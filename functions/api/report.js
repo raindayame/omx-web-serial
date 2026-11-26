@@ -1,0 +1,78 @@
+// Cloudflare Pages Function: POST /api/report -> open a GitHub issue.
+// Needs a Pages secret GITHUB_TOKEN (fine-grained PAT, Issues: read/write,
+// repo raindayame/omx-web-serial only). The token never appears in the repo
+// or the page JS. Without the token this endpoint answers 503.
+// Rate limit here is best-effort (per-isolate memory); the page is a low
+// traffic lab tool, so a per-IP 1/minute guard plus body caps is enough.
+const OWNER = "raindayame";
+const REPO = "omx-web-serial";
+const MAX_LOG = 20000;
+const MAX_BODY = 30000;
+const seen = new Map(); // ip -> last report timestamp (ms)
+
+function buildTitle(p) {
+  const n = p.channels ? p.channels.split(",").filter(Boolean).length : 0;
+  return `[回報] ${p.timeLocal || p.time || ""} ${n}通道`;
+}
+
+function buildBody(p) {
+  const lines = (p.log || "").split("\n").slice(-80).join("\n") || "(無日誌)";
+  return [
+    "## 回報資訊",
+    `- 時間：${p.timeLocal || p.time || ""}`,
+    `- 版本：${p.version || ""}`,
+    `- 頁面：${p.url || ""}`,
+    `- 儀器：${p.instrument || ""} / 模式：${p.mode || ""} / 通道：${p.channels || ""}`,
+    `- 瀏覽器：${p.userAgent || ""}`,
+    "",
+    "## 日誌（最後 80 行）",
+    "```",
+    lines,
+    "```",
+    "",
+  ].join("\n");
+}
+
+export async function onRequestPost(context) {
+  const { request, env } = context;
+  try {
+    const raw = await request.text();
+    if (raw.length > MAX_BODY) {
+      return Response.json({ ok: false, error: "內容過長" }, { status: 413 });
+    }
+    let p;
+    try { p = JSON.parse(raw); } catch { return Response.json({ ok: false, error: "JSON 格式錯誤" }, { status: 400 }); }
+    if (!p || typeof p !== "object") return Response.json({ ok: false, error: "內容錯誤" }, { status: 400 });
+    const log = typeof p.log === "string" ? p.log.slice(0, MAX_LOG) : "";
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const now = Date.now();
+    if (seen.has(ip) && now - seen.get(ip) < 60000) {
+      return Response.json({ ok: false, error: "回報太頻繁，請稍後再試" }, { status: 429 });
+    }
+    seen.set(ip, now);
+    const title = buildTitle({ ...p, log });
+    const body = buildBody({ ...p, log });
+    if (!env.GITHUB_TOKEN) {
+      return Response.json({ ok: false, error: "尚未設定 GITHUB_TOKEN" }, { status: 503 });
+    }
+    const gh = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/issues`, {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+        "User-Agent": "omx-web-serial-report",
+      },
+      body: JSON.stringify({ title, body }),
+    });
+    if (!gh.ok) {
+      const detail = await gh.text().catch(() => "");
+      return Response.json({ ok: false, error: `GitHub API ${gh.status} ${detail.slice(0, 200)}` }, { status: 502 });
+    }
+    const issue = await gh.json();
+    return Response.json({ ok: true, number: issue.number, url: issue.html_url });
+  } catch (e) {
+    return Response.json({ ok: false, error: String(e && e.message || e) }, { status: 500 });
+  }
+}

@@ -7,6 +7,8 @@
  */
 "use strict";
 
+const APP_VERSION = "2026-11-26-report"; // 回報 payload 帶的版本，改版時更新
+
 const $ = (id) => document.getElementById(id);
 
 /* ---------------- 日誌 ---------------- */
@@ -1852,8 +1854,59 @@ async function autoCalibrate() {
 }
 
 /* ---------------- 事件綁定 ---------------- */
+// 回報：把日誌尾段＋版本＋通道表送到 /api/report 開 GitHub issue。
+// 預覽站（8793）無 token 時只做 dry-run；正式站 Function 需設 GITHUB_TOKEN。
+let reporting = false;
+function buildReportPayload() {
+  const box = $("logBox");
+  const lines = box ? [...box.children].slice(-50).map((d) =>
+    d.textContent.replace(/^(\d\d:\d\d:\d\d)/, "$1 ")) : [];
+  return {
+    log: lines.join("\n"),
+    version: APP_VERSION,
+    url: location.href,
+    channels: S.channels.join(","),
+    instrument: S.instrument,
+    mode: S.mode,
+    userAgent: navigator.userAgent,
+    time: new Date().toISOString(),
+    timeLocal: new Date().toLocaleString("zh-TW", { hour12: false }),
+  };
+}
+async function reportIssue() {
+  const btn = $("btnReport"), st = $("reportStatus");
+  if (reporting) return;
+  reporting = true;
+  if (btn) btn.disabled = true;
+  if (st) st.textContent = "回報中…";
+  try {
+    const res = await fetch("/api/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildReportPayload()),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (data.dry_run) {
+      log(`回報測試（未真的開 issue）：標題「${data.title}」，內文 ${data.body.length} 字。`);
+      if (st) st.textContent = "測試已送出（未開 issue）";
+    } else {
+      log(`已回報：issue #${data.number} ${data.url}`);
+      if (st) st.textContent = `已回報 #${data.number}`;
+    }
+  } catch (e) {
+    log(`回報失敗：${e.message}`);
+    if (st) st.textContent = "回報失敗";
+  } finally {
+    reporting = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 function bindEvents() {
   $("btnConnect").onclick = connectSerial;
+  const rb = $("btnReport");
+  if (rb) rb.onclick = reportIssue;
   $("btnDisconnect").onclick = async () => { await disconnectSerial(); await forgetDevice(); };
 
   $("instSel").onchange = (e) => setInstrument(e.target.value);
