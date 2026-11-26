@@ -3,7 +3,7 @@
  *  - 115200 baud，UTF-8 文字行
  *  - 行內含 "SELECT MOD" -> 回寫 "1\\n"
  *  - 資料行須同時含 TEMP / HUMD，格式如 "123.4A 125.6B ... 25.3TEMP 60.1HUMD"
- *  - 首行自動偵測通道（16 / 32）；ADC 校正指令 "y{v1} {v2} {v3} {v4}\\n"
+ *  - 首行自動偵測通道（16 / 32，或其他以 A–P 開頭的通道數，需連續兩行一致）；ADC 校正指令 "y{v1} {v2} {v3} {v4}\\n"
  */
 "use strict";
 
@@ -44,6 +44,7 @@ const S = {
   instrument: "esp32",
   ws: null, kLink: "serial", rpcSeq: 0, rpcWait: {},
   channels: [], hasData: false,
+  pendingChannels: null, lastDetectLog: "",
   interval: 1, startTime: 0, lastRecordSec: 0,
   accum: {}, tempAcc: [], humdAcc: [],
   timeBuf: [], dataBuf: {}, sensBuf: {}, sensBufInv: {}, tempBuf: [], humdBuf: [],
@@ -973,11 +974,27 @@ function handleLine(line) {
     const allNumsValid = matches.every((m) => isNumStr(m[1]) && Number.isFinite(parseFloat(m[1])));
     const ok16 = detected.length === 16 && detected.every((c, i) => c === letters16[i]) && allNumsValid;
     const ok32 = detected.length === 32 && detected.every((c, i) => c === expected32[i]) && allNumsValid;
-    if (!ok16 && !ok32) {
+    // 未知通道數（如 36 通道：A–P＋AA–PP＋SA/HA/SB/HB）：首行須以 A–P 開頭、
+    // 至少 16 通道、無重複、數值全有效，且連續兩行通道表完全相同才鎖定，
+    // 以排除接上串流中途截到的半行。
+    const baseOk = detected.length >= 16 && allNumsValid
+      && detected.slice(0, 16).every((c, i) => c === letters16[i])
+      && new Set(detected).size === detected.length;
+    const okGeneral = baseOk && S.pendingChannels !== null
+      && S.pendingChannels.join(",") === detected.join(",");
+    if (!ok16 && !ok32 && !okGeneral) {
+      S.pendingChannels = baseOk ? detected : null;
       noteDroppedLine();
-      log(`通道偵測異常：首行僅 ${detected.length} 通道（${detected.join(",")}），非完整 16／32 通道，繼續等待有效首行。`);
+      // 同一批通道表只記一次，避免日誌洗版
+      const key = detected.join(",");
+      if (key !== S.lastDetectLog) {
+        S.lastDetectLog = key;
+        log(`通道偵測異常：首行僅 ${detected.length} 通道（${detected.join(",")}），非完整 16／32 通道${baseOk ? "，等下一行確認通道表" : "，繼續等待有效首行"}。`);
+      }
       return;
     }
+    S.pendingChannels = null;
+    S.lastDetectLog = "";
     S.channels = detected;
     S.hasData = true;
     clearNoDataTimer(); // M4：收到第一筆有效資料行，看門狗解除
@@ -1322,7 +1339,7 @@ async function resetSession() {
   }
   if (S.recording) await stopRecording(true);
   Object.assign(S, {
-    channels: [], hasData: false, startTime: performance.now(), lastRecordSec: 0,
+    channels: [], hasData: false, pendingChannels: null, lastDetectLog: "", startTime: performance.now(), lastRecordSec: 0,
     accum: {}, tempAcc: [], humdAcc: [],
     timeBuf: [], dataBuf: {}, sensBuf: {}, sensBufInv: {}, tempBuf: [], humdBuf: [],
     r0: {}, hasR0: false, rawHist: {}, csvRows: [], prevDownloadRows: [], lineBuf: "",
