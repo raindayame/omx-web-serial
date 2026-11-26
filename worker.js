@@ -1,14 +1,14 @@
-// Cloudflare Pages Function: POST /api/report -> open a GitHub issue.
-// Needs a Pages secret GITHUB_TOKEN (fine-grained PAT, Issues: read/write,
-// repo raindayame/omx-web-serial only). The token never appears in the repo
-// or the page JS. Without the token this endpoint answers 503.
-// Rate limit here is best-effort (per-isolate memory); the page is a low
-// traffic lab tool, so a per-IP 1/minute guard plus body caps is enough.
+// Cloudflare Worker entrypoint for omx-web-serial.
+// Serves the static files (via the ASSETS binding) and handles POST /api/report
+// by opening a GitHub issue with GITHUB_TOKEN (set as a Worker secret variable
+// in the dashboard). This site deploys as a Worker (wrangler deploy), NOT Pages,
+// so a functions/ directory does not run here and breaks wrangler's
+// auto-detection -- do not re-add functions/.
 const OWNER = "raindayame";
 const REPO = "omx-web-serial";
 const MAX_LOG = 20000;
 const MAX_BODY = 30000;
-const seen = new Map(); // ip -> last report timestamp (ms)
+const seen = new Map(); // ip -> last report timestamp (ms), best-effort per isolate
 
 function buildTitle(p) {
   const n = p.channels ? p.channels.split(",").filter(Boolean).length : 0;
@@ -33,8 +33,7 @@ function buildBody(p) {
   ].join("\n");
 }
 
-export async function onRequestPost(context) {
-  const { request, env } = context;
+async function handleReport(request, env) {
   try {
     const raw = await request.text();
     if (raw.length > MAX_BODY) {
@@ -76,3 +75,13 @@ export async function onRequestPost(context) {
     return Response.json({ ok: false, error: String(e && e.message || e) }, { status: 500 });
   }
 }
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/report" && request.method === "POST") {
+      return handleReport(request, env);
+    }
+    return env.ASSETS.fetch(request);
+  },
+};
