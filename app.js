@@ -3,7 +3,7 @@
  *  - 115200 baud，UTF-8 文字行
  *  - 行內含 "SELECT MOD" -> 回寫 "1\\n"
  *  - 資料行須同時含 TEMP / HUMD，格式如 "123.4A 125.6B ... 25.3TEMP 60.1HUMD"
- *  - 首行自動偵測通道（16 / 32，或其他以 A–P 開頭的通道數，需連續兩行一致）；ADC 校正指令 "y{v1} {v2} {v3} {v4}\\n"
+ *  - 首行自動偵測通道（16 / 32，或其他以 A–P 開頭的通道數，需連續兩行一致）；ADC 校正指令 "y{v1} {v2} {v3} {v4}\\n"（Vcc1–Vcc4，A–P）與 "x{v5} {v6} {v7} {v8}\\n"（Vcc5–Vcc8，AA–PP）
  */
 "use strict";
 
@@ -74,7 +74,9 @@ const S = {
     func: "VOLT:DC", range: "AUTO", nplc: "10", ready: false,
     measuring: false, loopRunning: false, samples: [], last: NaN,
   },
-  adc: [3.28, 3.27, 3.27, 3.28],
+  adc: [3.28, 3.27, 3.27, 3.28, 3.32794, 3.32794, 3.32794, 3.32794], // Vcc1–Vcc8；後 4 個無校正紀錄時用韌體預設值
+  rl: 47000, // 負載電阻 Ω（全 32 通道共用）；韌體斷電回 47000，網頁連線時送回
+  rlSent: null, // 上次成功送到板子的 RL 值；避免改值後點「設置」時重複送同一值
   calDone: [],
   rules: {
     resistance: { enabled: false, min: 0, max: 1000 },
@@ -227,6 +229,8 @@ async function confirmReconnectVerified() {
     try { await sendAdcValues(S.adc); log("已將本場次校正值送回裝置。"); }
     catch (e) { log(`校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
   }
+  try { await sleepMs(150); await sendRl(S.rl); S.rlSent = S.rl; }
+  catch (e) { log(`RL 送回失敗：${e.message}`); }
 }
 // M5：驗證逾時——該埠在時限內沒回傳 ESP32 資料，關掉它、換下一個埠重試。
 async function failReconnectVerify() {
@@ -276,6 +280,8 @@ async function tryAutoReconnect() {
             try { await sendAdcValues(S.adc); log("已將本場次校正值送回裝置。"); }
             catch (e) { log(`校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
           }
+          try { await sleepMs(150); await sendRl(S.rl); S.rlSent = S.rl; }
+          catch (e) { log(`RL 送回失敗：${e.message}`); }
           readLoop();
           return;
         }
@@ -951,6 +957,10 @@ function handleLine(line) {
     // S.hasData 仍為 false，不送回（依 2026-11-01 決定，每次開機重新校正）。
     const resendCal = S.hasData && S.calDone.length > 0;
     writeLine("1\n").then(async () => {
+      // RL 是硬體常數（非本場次校正），板子重開一定回到 47000，所以
+      // 不論本場次有無校正值都先送回；校正值仍照舊規則（本場次有才送）。
+      try { await sendRl(S.rl); S.rlSent = S.rl; }
+      catch (e) { log(`RL 送回失敗：${e.message}`); }
       if (!resendCal) return;
       try { await sendAdcValues(S.adc); log("裝置疑似重啟，已將本場次校正值送回裝置。"); }
       catch (e) { log(`校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
@@ -1193,6 +1203,12 @@ function updateLiveUI(avg, sens, avgT, avgH, recordSec) {
   $("modTemp").textContent = avgT.toFixed(2);
   $("modHumd").textContent = avgH.toFixed(2);
 
+  // SA/HA/SB/HB 電壓顯示（36 通道韌體才有；沒有這四個通道時維持 "—"）
+  for (const k of ["SA", "HA", "SB", "HB"]) {
+    const el = $(`volt${k}`);
+    if (el) el.textContent = Number.isFinite(avg[k]) ? avg[k].toFixed(1) : "—";
+  }
+
   // 通道卡
   const vals = S.mode === "SENSITIVITY" ? sens : avg;
   const unit = S.mode === "SENSITIVITY" ? S.sensRatio : "kΩ";
@@ -1315,9 +1331,10 @@ function updateConnUI() {
   $("connText").textContent = S.connected ? "已連線" : (S.reconnecting ? "重連中…" : "未連線");
   updateWorkflowUI();
 }
-// 流程顏色提醒（只提醒，不擋操作）：連上後自動校正亮主色；四組全校完換開始記錄亮主色；記錄中兩者都回復原色
+// 流程顏色提醒（只提醒，不擋操作）：連上後自動校正亮主色；全部組別校完換開始記錄亮主色；記錄中兩者都回復原色
 function updateWorkflowUI() {
-  const allDone = Array.isArray(S.calDone) && S.calDone.length >= 4;
+  const totalGroups = S.channels.length > 16 ? 8 : 4;
+  const allDone = Array.isArray(S.calDone) && S.calDone.length >= totalGroups;
   const esp = S.connected && S.instrument === "esp32" && !S.recording;
   const autoBtn = $("btnAutoCal");
   if (autoBtn) autoBtn.classList.toggle("primary", esp && !allDone);
@@ -1325,7 +1342,7 @@ function updateWorkflowUI() {
   if (recBtn) recBtn.classList.toggle("primary", esp && allDone);
 }
 function updateCalIndicators() {
-  for (let g = 0; g < 4; g++) {
+  for (let g = 0; g < 8; g++) {
     const el = $(`adcCal${g + 1}`);
     if (el) el.classList.toggle("done", Array.isArray(S.calDone) && S.calDone.includes(g));
   }
@@ -1677,16 +1694,22 @@ function fmtR(v) { return Number.isFinite(v) ? Number(v).toPrecision(4) : ""; }
  * 多少 kΩ」的斜率與方向，再依誤差逐步調整、每步不超過 0.10 V，
  * 直到讀值落在目標 ±1% 內。失敗時把原值送回，板子不留壞值。
  * 注意：校正的是整組 ADC，ADC1=A–D、ADC2=E–H、ADC3=I–L、
- * ADC4=M–P，同一組的 4 個通道會一起受影響。 */
+ * ADC4=M–P、ADC5=AA–DD、ADC6=EE–HH、ADC7=II–LL、ADC8=MM–PP，
+ * 同一組的 4 個通道會一起受影響。ADC1–ADC4 用 y 指令送 Vcc1–Vcc4，
+ * ADC5–ADC8 用 x 指令送 Vcc5–Vcc8。 */
 function adcGroupForChannel(ch) {
   if (!ch) return -1;
+  // 單字母 A–P：ADC1–ADC4（Vcc1–Vcc4，y 指令）
   if (/^[A-P]$/.test(ch)) return Math.floor((ch.charCodeAt(0) - 65) / 4);
-  // 32 通道時只有 4 組校正值，後 16 通道以 16 為週期循環對應
-  const idx = S.channels.indexOf(ch);
-  return idx >= 0 ? Math.floor((idx % 16) / 4) : -1;
+  // 雙字母 AA–PP（須為重複字母）：ADC5–ADC8（Vcc5–Vcc8，x 指令）；
+  // SA/HA/SB/HB 是電壓通道，不是電阻通道，不可校正
+  if (/^([A-P])\1$/.test(ch)) return Math.floor((ch.charCodeAt(0) - 65) / 4) + 4;
+  return -1;
 }
 function adcGroupChannels(group) {
-  const letters = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P"];
+  const letters = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+    "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ", "KK", "LL", "MM", "NN", "OO", "PP"];
+  if (group < 0 || group > 7) return "";
   return letters.slice(group * 4, group * 4 + 4).join("、");
 }
 function medianOf(arr) {
@@ -1706,18 +1729,40 @@ async function waitForFreshSamples(ch, fromSeq, need, timeoutMs) {
   throw new Error("等不到新的量測資料（逾時）");
 }
 async function readChannelMedian(ch) {
-  // 每筆平均值約 S.interval 秒一筆，留 2 筆的緩衝再加 5 秒給韌體反應
-  const timeoutMs = Math.max(15000, (2 + 2) * (S.interval || 1) * 1000 + 5000);
-  const samples = await waitForFreshSamples(ch, S.seq[ch] || 0, 2, timeoutMs);
+  // 韌體每通道是 20 筆滑動平均，改 Vcc 後約 6–8 秒才完全穩定：
+  // 等的樣本數以「約 7 秒」換算（至少 2 筆），再加 5 秒給韌體反應
+  const need = Math.max(2, Math.ceil(7 / (S.interval || 1)));
+  const timeoutMs = Math.max(20000, (need + 2) * (S.interval || 1) * 1000 + 5000);
+  const samples = await waitForFreshSamples(ch, S.seq[ch] || 0, need, timeoutMs);
   return medianOf(samples);
 }
 async function sendAdcValues(vs) {
-  await writeLine("y" + vs.map(fmtAdc).join(" ") + "\n");
+  // 韌體：y＝Vcc1–Vcc4（A–P），x＝Vcc5–Vcc8（AA–PP）；兩行分開送，
+  // 中間留一點時間給韌體每輪迴圈逐字讀取
+  await writeLine("y" + vs.slice(0, 4).map(fmtAdc).join(" ") + "\n");
+  if (vs.length >= 8) {
+    await sleepMs(150);
+    await writeLine("x" + vs.slice(4, 8).map(fmtAdc).join(" ") + "\n");
+  }
 }
-// 自動校正通道選單：按 ADC 組分 4 色，4 個通道一色，
-// 後 16 通道以 16 為週期循環對應，故顏色也跟著循環。
+async function sendRl(v) {
+  // 韌體：r＝RL（全通道共用，unsigned long Ω）；字母後直接接整數
+  await writeLine("r" + Math.round(v) + "\n");
+}
+async function applyRl() {
+  // 輸入框的值：驗證後寫入 S.rl、存檔；已連線且與上次送出的值不同才送 r 指令
+  const v = parseFloat($("rlInput").value);
+  if (!Number.isFinite(v) || v <= 0) { $("rlInput").value = S.rl; return; }
+  S.rl = Math.round(v);
+  $("rlInput").value = S.rl;
+  saveSettings();
+  if (!S.connected || S.rl === S.rlSent) return;
+  try { await sendRl(S.rl); S.rlSent = S.rl; log(`RL 已設為 ${S.rl} Ω。`); }
+  catch (e) { log(`RL 送出失敗：${e.message}`); }
+}
+// 自動校正通道選單：按 ADC 組分 8 色，4 個通道一色。
 // 淺色底＋深色字，展開的選單與收起的選單都看得清楚。
-const AUTO_CAL_GROUP_COLORS = ["#dbeafe", "#dcfce7", "#fef3c7", "#fce7f3"];
+const AUTO_CAL_GROUP_COLORS = ["#dbeafe", "#dcfce7", "#fef3c7", "#fce7f3", "#e0e7ff", "#ffedd5", "#ede9fe", "#cffafe"];
 function autoCalGroupColor(ch) {
   const g = adcGroupForChannel(ch);
   return g >= 0 ? AUTO_CAL_GROUP_COLORS[g] : "";
@@ -1727,14 +1772,16 @@ function refreshAutoCalChannels() {
   if (!sel || !S.channels.length) return;
   const cur = sel.value;
   sel.innerHTML = "";
-  for (const ch of S.channels) {
+  // 只列可校正的電阻通道：SA/HA/SB/HB 是電壓通道，不進校正選單
+  const calChs = S.channels.filter((ch) => adcGroupForChannel(ch) >= 0);
+  for (const ch of calChs) {
     const o = document.createElement("option");
     o.value = ch; o.textContent = ch;
     o.style.backgroundColor = autoCalGroupColor(ch);
     o.style.color = "#111827";
     sel.appendChild(o);
   }
-  if (S.channels.includes(cur)) sel.value = cur;
+  if (calChs.includes(cur)) sel.value = cur;
   // 收起的選單跟著目前選到的通道換色
   sel.style.backgroundColor = autoCalGroupColor(sel.value);
   sel.style.color = "#111827";
@@ -1759,8 +1806,8 @@ async function autoCalibrate() {
     log(`自動校正失敗：尚未收到通道 ${ch} 的資料，請先連線並等首筆資料。`); return;
   }
   const group = adcGroupForChannel(ch);
-  if (group < 0 || group > 3) {
-    log(`自動校正失敗：通道 ${ch} 無法對應到 ADC1–ADC4。`); return;
+  if (group < 0 || group > 7) {
+    log(`自動校正失敗：通道 ${ch} 無法對應到 ADC1–ADC8。`); return;
   }
   const orig = [...S.adc];
   const origV = orig[group];
@@ -1824,7 +1871,7 @@ async function autoCalibrate() {
       if (!S.calDone.includes(group)) S.calDone.push(group);
       updateCalIndicators(); updateWorkflowUI();
       $("autoCalState").textContent = `已校正：ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
-      log(`自動校正完成：通道 ${ch} ${fmtR(bestMeasured)} kΩ，ADC${group + 1} 由 ${fmtAdc(origV)} V 改為 ${fmtAdc(bestV)} V（y${bestVs.map(fmtAdc).join(" ")}）。`);
+      log(`自動校正完成：通道 ${ch} ${fmtR(bestMeasured)} kΩ，ADC${group + 1} 由 ${fmtAdc(origV)} V 改為 ${fmtAdc(bestV)} V（y${bestVs.slice(0, 4).map(fmtAdc).join(" ")} / x${bestVs.slice(4, 8).map(fmtAdc).join(" ")}）。`);
     } else if (bestV !== origV) {
       $("autoCalState").textContent = `未達 ±1%，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
       log(`自動校正未達 ±1%（最佳 ${fmtR(bestMeasured)} kΩ），已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
@@ -1919,6 +1966,11 @@ function bindEvents() {
   $("btnKPause").onclick = kTogglePause;
   $("btnKBase").onclick = kSetBase;
   $("btnKExcel").onclick = kExportExcel;
+
+  // 負載電阻 RL：改值後按「設置」送 r 指令（全通道共用，韌體斷電回 47000）；
+  // 輸入框失焦時也套用同一邏輯，同一值不會重複送
+  $("rlInput").onchange = applyRl;
+  $("btnRlSet").onclick = applyRl;
 
   // Agilent 34401A 控制
   $("aFunc").onchange = async (e) => {
@@ -2155,14 +2207,14 @@ function drawTimer() {
 }
 
 /* ---------------- Sensor 標籤 ---------------- */
-// 通道對應的氣體標籤，僅供對照看，不影響量測。16 通道 A–P：A=CO、B=NO2、C=H2S、D 無 sensor、
-// E=CH4、F=EtOH、G=CH2-4、H=H2、I=VOCs、J=NH3、K–P 無 sensor；可在 textbox 直接改，改動隨設定存 localStorage。
+// 通道對應的氣體標籤，僅供對照看，不影響量測。32 通道 A–P＋AA–PP：A=CO、B=NO2、C=H2S、D 無 sensor、
+// E=CH4、F=EtOH、G=CH2-4、H=H2、I=VOCs、J=NH3、K–P 與 AA–PP 無 sensor；可在 textbox 直接改，改動隨設定存 localStorage。
 // 注意：標籤 input 只能用 data-sensor-ch，不可用 data-ch——通道卡也用 data-ch，
 // updateLiveUI／refreshSparks 是用 querySelector('[data-ch="..."]') 找通道卡，
 // 若標籤 input 也叫 data-ch 且在左側邊欄先出現，就會被誤認成通道卡，
 // 再對 input 取 .ch-val（null）的 textContent 會丟錯，readLoop 會誤判為讀取失敗而重連。
-const SENSOR_CHS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P"];
-const SENSOR_DEFAULTS = { A: "CO", B: "NO2", C: "H2S", D: "", E: "CH4", F: "EtOH", G: "CH2-4", H: "H2", I: "VOCs", J: "NH3", K: "", L: "", M: "", N: "", O: "", P: "" };
+const SENSOR_CHS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ", "KK", "LL", "MM", "NN", "OO", "PP"];
+const SENSOR_DEFAULTS = { A: "CO", B: "NO2", C: "H2S", D: "", E: "CH4", F: "EtOH", G: "CH2-4", H: "H2", I: "VOCs", J: "NH3", K: "", L: "", M: "", N: "", O: "", P: "", AA: "", BB: "", CC: "", DD: "", EE: "", FF: "", GG: "", HH: "", II: "", JJ: "", KK: "", LL: "", MM: "", NN: "", OO: "", PP: "" };
 const SUB_DIGITS = { "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉" };
 function sensorSub(s) { return String(s).replace(/\d/g, d => SUB_DIGITS[d] || d); }
 function sensorTags() {
@@ -2218,7 +2270,7 @@ function saveSettings() {
   const c = store.load();
   c.baud = $("baudSel").value;
   c["baud_" + S.instrument] = $("baudSel").value;
-  c.interval = S.interval; c.adc = S.adc; c.rules = S.rules; c.sensorTags = S.sensorTags;
+  c.interval = S.interval; c.adc = S.adc; c.rl = S.rl; c.rules = S.rules; c.sensorTags = S.sensorTags;
   c.segMs = S.segMs; c.instrument = S.instrument; c.kVolt = S.k.vSet; c.kComp = S.k.comp;
   c.legendMode = S.legendMode;
   c.kLink = $("connModeSel").value; c.gpibAddr = $("gpibAddr").value;
@@ -2259,9 +2311,12 @@ function loadSettings() {
     $("segSel").value = String(S.segMs);
     if ($("segSel").value !== String(S.segMs)) { S.segMs = 0; $("segSel").value = "0"; }
   }
-  if (Array.isArray(c.adc) && c.adc.length === 4) {
-    S.adc = c.adc;
+  if (Array.isArray(c.adc) && (c.adc.length === 8 || c.adc.length === 4)) {
+    // 舊設定只有 4 組（ADC1–ADC4），後 4 組補韌體預設值 3.32794
+    S.adc = c.adc.length === 8 ? c.adc : [...c.adc, 3.32794, 3.32794, 3.32794, 3.32794];
   }
+  if (Number.isFinite(c.rl) && c.rl > 0) S.rl = Math.round(c.rl);
+  $("rlInput").value = S.rl;
   if (c.rules) {
     Object.assign(S.rules.resistance, c.rules.resistance || {});
     Object.assign(S.rules.sensitivity, c.rules.sensitivity || {});

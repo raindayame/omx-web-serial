@@ -66,6 +66,14 @@ button.recording { background: #991b1b; border-color: #ef4444; color: #fff; }
 .adc-box { border: 2px solid var(--red); border-radius: 8px; padding: 4px 10px; font-size: 12px; background: rgba(248, 113, 113, 0.10); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2); }
 .adc-box.done { border-color: var(--green); background: rgba(74, 222, 128, 0.10); }
 
+/* SA/HA/SB/HB 電壓顯示：兩列兩欄，比照深色卡風格 */
+.volt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.volt-box { background: #0b1220; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; color: var(--muted); }
+.volt-box strong { font-size: 15px; color: var(--text); font-variant-numeric: tabular-nums; }
+#rlInput { width: 88px; padding: 2px 6px; }
+.volt-box.volt-wide { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; }
+#btnRlSet { margin-left: auto; padding: 3px 14px; }
+
 input[type="number"], select {
   background: #0b1220; color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 100%;
@@ -132,8 +140,8 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .k-live { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; margin: 8px 0; }
 .k-live strong { font-size: 18px; margin: 0 4px; font-variant-numeric: tabular-nums; }
 
-/* Sensor 標籤（僅供對照看，不影響量測）：配深色介面，與通道卡一體；直向排：左欄 A–H、右欄 I–P */
-.sensor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: repeat(8, auto); grid-auto-flow: column; gap: 6px; }
+/* Sensor 標籤（僅供對照看，不影響量測）：配深色介面，與通道卡一體；直向排：左欄 A–P、右欄 AA–PP */
+.sensor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: repeat(16, auto); grid-auto-flow: column; gap: 6px; }
 .sensor-tag {
   background: #0b1220; border: 1px solid var(--line); border-radius: 6px; min-width: 0;
   padding: 2px 8px; display: flex; flex-direction: row; align-items: center; gap: 6px;
