@@ -53,6 +53,7 @@ const S = {
   r0: {}, hasR0: false, rawHist: {},
   mode: "RESISTANCE", sensRatio: "R/R0",
   legendMode: "end", // 圖例：end＝右側直排標籤（新版），top＝上方橫排圖例（舊版）
+  theme: "dark", // 外觀模式：light 白／dark 黑／system 與系統一致
   csvRows: [], recording: false, recResRows: [], recSensRows: [], recSensRowsInv: [],
   // M7：下載模式下已觸發過一次下載、但尚未確認寫入成功的分段列，
   // 下次分段會再隨新資料一併下載一次，之後才丟棄。
@@ -63,7 +64,9 @@ const S = {
   // M5：自動重連時 VID/PID 無法確認的埠，需等 ESP32 資料驗證通過才算成功
   awaitingReconnectVerify: false, reconnectVerifyTimer: null,
   chPage: 0, chView: "page",
+  suppressUI: false, // 補點期間暫停即時重畫（三角波模擬用），平時 false
   dirHandle: null, segMs: 0, segStart: 0, segBusy: false, segFileHandle: null,
+  segLabelRow: null, segLabelDirty: false, // 分段檔首列標籤列：已寫入的文字；改過未更新時 segLabelDirty
   events: [],
   k: {
     vSet: 1.0, comp: 0.1, outputOn: false, paused: false, ready: false,
@@ -950,7 +953,9 @@ function noteDroppedLine() {
 }
 
 /* ---------------- 協定解析 ---------------- */
-function handleLine(line) {
+function handleLine(line, atMs) {
+  // atMs（選用，預覽三角波模擬補點用）：指定此行資料的時間戳（performance.now() 刻度），
+  // 不傳則用當下時間；實體序列埠一律不傳。
   if (line.includes("SELECT MOD")) {
     // 裝置重啟會重印 SELECT MOD：場次中途（已收過有效資料）且本場次已有
     // 校正值時，韌體校正值已回到預設，須把 S.adc 送回；初次連接時
@@ -1030,7 +1035,7 @@ function handleLine(line) {
 
   const tm = line.match(/([-0-9.]+)TEMP/);
   const hm = line.match(/([-0-9.]+)HUMD/);
-  const lineMs = performance.now();
+  const lineMs = atMs !== undefined ? atMs : performance.now();
   for (const ch of S.channels) if (ch in parsed) {
     S.accum[ch].push(parsed[ch]);
     const h = (S.rawHist[ch] = S.rawHist[ch] || []);
@@ -1040,7 +1045,7 @@ function handleLine(line) {
   if (tm && isNumStr(tm[1])) { const v = parseFloat(tm[1]); if (Number.isFinite(v)) S.tempAcc.push(v); }
   if (hm && isNumStr(hm[1])) { const v = parseFloat(hm[1]); if (Number.isFinite(v)) S.humdAcc.push(v); }
 
-  const elapsed = (performance.now() - S.startTime) / 1000;
+  const elapsed = ((atMs !== undefined ? atMs : performance.now()) - S.startTime) / 1000;
   if (elapsed - S.lastRecordSec < S.interval) return;
   S.lastRecordSec = elapsed;
   recordSample(Math.round(elapsed));
@@ -1080,14 +1085,15 @@ function recordSample(recordSec) {
   }
 
   const timerSec = currentTimerSec();
-  const row = [recordSec, timerSec, ...S.channels.map((ch) => (hasSample[ch] ? avg[ch].toFixed(3) : "")), avgT.toFixed(2), avgH.toFixed(2)];
+  const row = [recordSec, ...S.channels.map((ch) => (hasSample[ch] ? avg[ch].toFixed(3) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec];
   S.csvRows.push(row);
   if (S.recording) {
     S.recResRows.push(row);
-    S.recSensRows.push([recordSec, timerSec, ...S.channels.map((ch) => (hasSample[ch] ? sens[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2)]);
-    S.recSensRowsInv.push([recordSec, timerSec, ...S.channels.map((ch) => (hasSample[ch] ? sensInv[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2)]);
+    S.recSensRows.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sens[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec]);
+    S.recSensRowsInv.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sensInv[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec]);
   }
-  updateLiveUI(avg, S.sensRatio === "R/R0" ? sens : sensInv, avgT, avgH, recordSec);
+  // 補點期間（S.suppressUI）只寫資料不重畫，最後一點再一次重畫，避免回來時連畫幾百次卡住。
+  if (!S.suppressUI) updateLiveUI(avg, S.sensRatio === "R/R0" ? sens : sensInv, avgT, avgH, recordSec);
 }
 
 // 計時開始時自動擷取 R0：取「按下計時前 5 秒」那一刻的原始讀值
@@ -1363,7 +1369,7 @@ async function resetSession() {
     timeBuf: [], dataBuf: {}, sensBuf: {}, sensBufInv: {}, tempBuf: [], humdBuf: [],
     r0: {}, hasR0: false, rawHist: {}, csvRows: [], prevDownloadRows: [], lineBuf: "",
     seq: {}, droppedLines: 0, lastDropWarn: 0,
-    segStart: performance.now(), segFileHandle: null, calDone: [],
+    segStart: performance.now(), segFileHandle: null, segLabelRow: null, segLabelDirty: false, calDone: [],
   });
   mainChart.clear(); mainChart.resetVisible();
   $("chGrid").innerHTML = "";
@@ -1454,10 +1460,24 @@ function csvHeader() {
   if (S.instrument === "agilent") {
     return ["Time(s)", "Function", "Reading", "Unit"];
   }
-  return ["Time(s)", "Timer(s)", ...S.channels, "TEMP", "HUMD"];
+  return ["Time(s)", ...S.channels, "TEMP", "HUMD", "Timer(s)"];
+}
+// CSV 儲存格跳脫（標籤是使用者輸入，可能含逗號／引號）
+function csvCell(v) {
+  const s = String(v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+// 標籤列（ESP32 專用）：第 1 列放 Sensor 標籤，對齊各通道欄；無標籤留空。
+// 其餘儀器沒有通道標籤，不加此列。
+function csvLabelRow() {
+  if (S.instrument !== "esp32") return null;
+  const tags = sensorTags();
+  return ["", ...S.channels.map((ch) => csvCell(tags[ch] || "")), "", "", ""];
 }
 function buildCSVText(rows) {
-  return "\uFEFF" + [csvHeader(), ...rows].map((r) => r.join(",")).join("\r\n");
+  const labelRow = csvLabelRow();
+  const head = labelRow ? [labelRow, csvHeader()] : [csvHeader()];
+  return "\uFEFF" + [...head, ...rows].map((r) => r.join(",")).join("\r\n");
 }
 function downloadCSV(filename, rows) {
   const a = document.createElement("a");
@@ -1490,11 +1510,15 @@ async function flushSegment() {
       }
       const f = await S.segFileHandle.getFile();
       const body = rows.map((r) => r.join(",")).join("\r\n") + "\r\n";
-      const text = (f.size === 0 ? "\uFEFF" + csvHeader().join(",") + "\r\n" : "") + body;
+      const labelRow = csvLabelRow();
+      const head = labelRow ? labelRow.join(",") + "\r\n" + csvHeader().join(",") : csvHeader().join(",");
+      const text = (f.size === 0 ? "\uFEFF" + head + "\r\n" : "") + body;
       const w = await S.segFileHandle.createWritable({ keepExistingData: true });
       await w.seek(f.size);
       await w.write(text);
       await w.close();
+      // 首次寫入時記下檔首標籤列，之後標籤改過可在自動儲存時更新。
+      if (f.size === 0) S.segLabelRow = labelRow ? labelRow.join(",") : null;
       log(`分段存檔：已追加 ${rows.length} 筆 → 所選資料夾（同一檔案累積）。`);
       S.prevDownloadRows = []; // 本批已寫入；寫入期間新到的資料仍在 S.csvRows，不清空
     } else {
@@ -1519,6 +1543,45 @@ async function flushSegment() {
     log(`分段存檔失敗：${e.message}`);
   } finally {
     S.segBusy = false;
+    // 標籤改過未更新到檔案時，在自動儲存後補更新。
+    if (S.segLabelDirty) { S.segLabelDirty = false; refreshSegLabelRow(); }
+  }
+}
+
+// 更新分段檔首列的 Sensor 標籤列（標籤改過時；僅資料夾模式）。
+// 會重寫整個檔案（只換首列，其餘資料不動）；寫入中則標記，待寫完再補。
+async function refreshSegLabelRow() {
+  if (!S.segFileHandle || !S.hasData) return;
+  const labelRow = csvLabelRow();
+  if (!labelRow) return;
+  const labelText = labelRow.join(",");
+  if (labelText === S.segLabelRow) return; // 沒變，不用重寫
+  if (S.segBusy) { S.segLabelDirty = true; return; }
+  S.segBusy = true;
+  try {
+    const f = await S.segFileHandle.getFile();
+    let text = await f.text();
+    const hasBom = text.charCodeAt(0) === 0xFEFF;
+    const body = hasBom ? text.slice(1) : text;
+    const nl = body.indexOf("\r\n");
+    if (nl < 0) return; // 檔案異常（無換行），不動
+    const firstLine = body.slice(0, nl);
+    const rest = body.slice(nl + 2);
+    // 首列若是標頭（舊檔無標籤列），在上方插入標籤列；否則換掉原標籤列。
+    const newBody = firstLine.startsWith("Time(s),")
+      ? labelText + "\r\n" + body
+      : labelText + "\r\n" + rest;
+    const w = await S.segFileHandle.createWritable({ keepExistingData: false });
+    await w.write("\uFEFF" + newBody);
+    await w.close();
+    S.segLabelRow = labelText;
+    S.segLabelDirty = false;
+    log("分段檔標籤列已更新。");
+  } catch (e) {
+    log(`分段檔標籤列更新失敗：${e.message}`);
+  } finally {
+    S.segBusy = false;
+    if (S.segLabelDirty) { S.segLabelDirty = false; refreshSegLabelRow(); }
   }
 }
 
@@ -2115,10 +2178,15 @@ function bindEvents() {
 
   // M2：碼表改以 performance.now() 時間戳計時，不再數 setInterval tick，
   // 背景分頁計時器被節流也不會落後——回來時由時間戳直接算出正確秒數。
-  // 開始／歸零同一按鈕：沒跑按「計時開始」起跑，跑著按「歸零」停止並歸零（不記分圈）。
+  // 開始／歸零：兩顆按鈕在計時跑著時都是「歸零」，在哪邊按就在哪邊歸零；
+  // 沒跑時左邊是「計時開始」、右邊是「計時開始，設置Rair」。
   const syncTimerBtn = () => {
     $("btnTimerToggle").textContent = S.timerRunning ? "歸零" : "計時開始";
-    $("btnTimerStartR0").disabled = S.timerRunning; // 計時跑著時不能再按「計時開始，設置Rair」
+    $("btnTimerStartR0").textContent = S.timerRunning ? "歸零" : "計時開始，設置Rair";
+  };
+  const resetTimer = () => {
+    S.timerRunning = false; S.timerStartMs = 0; S.timerAccumMs = 0; S.timerSec = 0; drawTimer();
+    syncTimerBtn();
   };
   const startTimer = (withR0) => {
     S.timerRunning = true; S.timerStartMs = performance.now();
@@ -2126,16 +2194,12 @@ function bindEvents() {
     syncTimerBtn();
   };
   $("btnTimerToggle").onclick = () => {
-    if (S.timerRunning) {
-      S.timerRunning = false; S.timerStartMs = 0; S.timerAccumMs = 0; S.timerSec = 0; drawTimer();
-    } else {
-      startTimer(false);
-    }
-    syncTimerBtn();
+    if (S.timerRunning) resetTimer();
+    else startTimer(false);
   };
   $("btnTimerStartR0").onclick = () => {
-    if (S.timerRunning) return;
-    startTimer(true);
+    if (S.timerRunning) resetTimer();
+    else startTimer(true);
   };
   setInterval(() => {
     if (S.timerRunning) {
@@ -2251,6 +2315,7 @@ function renderSensorBox() {
       S.sensorTags[inp.dataset.sensorCh] = v;
       inp.closest(".sensor-tag").classList.toggle("empty", !v);
       saveSettings();
+      refreshSegLabelRow(); // 標籤改過，分段檔首列跟著更新
     });
     inp.addEventListener("keydown", e => { if (e.key === "Enter") inp.blur(); });
   });
@@ -2261,6 +2326,7 @@ function renderSensorBox() {
       S.sensorTags = { ...SENSOR_DEFAULTS };
       saveSettings();
       renderSensorBox();
+      refreshSegLabelRow(); // 標籤還原，分段檔首列跟著更新
     };
   }
 }
@@ -2336,9 +2402,42 @@ function loadSettings() {
   renderSensorBox();
 }
 
+/* ---------------- 外觀模式（單顆按鈕循環：白 → 黑 → 系統） ---------------- */
+const THEME_MODES = ["light", "dark", "system"];
+const THEME_LABELS = { light: "白模式", dark: "黑模式", system: "與系統一致" };
+function resolveTheme(mode) {
+  if (mode === "light") return "light";
+  if (mode === "dark") return "dark";
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+function applyTheme(mode) {
+  if (!THEME_MODES.includes(mode)) mode = "dark";
+  document.documentElement.dataset.theme = resolveTheme(mode);
+  document.documentElement.dataset.themeMode = mode;
+  S.theme = mode;
+  const btn = $("btnTheme");
+  if (btn) btn.title = `${THEME_LABELS[mode]}（點按切換）`;
+  if (typeof mainChart !== "undefined" && mainChart) mainChart.redraw();
+  const c = store.load(); c.theme = mode; store.save(c);
+}
+function initTheme() {
+  const c = store.load();
+  applyTheme(THEME_MODES.includes(c.theme) ? c.theme : "dark");
+  const btn = $("btnTheme");
+  if (btn) btn.onclick = () => {
+    const next = THEME_MODES[(THEME_MODES.indexOf(S.theme) + 1) % THEME_MODES.length];
+    applyTheme(next);
+  };
+  // 系統模式：跟著 OS 淺／深色即時切換
+  window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+    if (S.theme === "system") applyTheme("system");
+  });
+}
+
 /* ---------------- 啟動 ---------------- */
 initCharts();
 loadSettings();
+initTheme();
 bindEvents();
 applyLegendMode();
 drawTimer();

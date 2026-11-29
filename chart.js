@@ -200,9 +200,13 @@ class LineChart {
 
   draw(nowT, yLabel, colorFn) {
     const ctx = this.ctx, W = this.w, H = this.h;
+    // 白模式：圖表底與格線跟著翻淺（其餘系列色不變）
+    const light = document.documentElement.dataset.theme === "light";
+    const chartBg = light ? "#f8fafc" : "#0b1220";
+    const gridColor = light ? "#e2e8f0" : "#1e293b";
     ctx.clearRect(0, 0, W, H);
     // 整塊畫布先填深底，避免透明底被瀏覽器/外掛亂解讀
-    ctx.fillStyle = "#0b1220";
+    ctx.fillStyle = chartBg;
     ctx.fillRect(0, 0, W, H);
     const pw = W - this.padL - this.padR, ph = H - this.padT - this.padB;
     if (pw <= 0 || ph <= 0) return;
@@ -224,9 +228,9 @@ class LineChart {
     const tMin = tMax - this.windowSec;
 
     // 背景與格線
-    ctx.fillStyle = "#0b1220";
+    ctx.fillStyle = chartBg;
     ctx.fillRect(this.padL, this.padT, pw, ph);
-    ctx.strokeStyle = "#1e293b"; ctx.lineWidth = 1;
+    ctx.strokeStyle = gridColor; ctx.lineWidth = 1;
     ctx.fillStyle = "#64748b"; ctx.font = "11px Consolas, monospace";
     ctx.textAlign = "right"; ctx.textBaseline = "middle";
 

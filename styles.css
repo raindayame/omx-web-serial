@@ -2,6 +2,7 @@
   --bg: #0f172a;
   --panel: #1e293b;
   --panel2: #273449;
+  --deep: #0b1220;
   --line: #334155;
   --text: #e2e8f0;
   --muted: #94a3b8;
@@ -10,6 +11,60 @@
   --red: #f87171;
   --amber: #fbbf24;
 }
+/* 白模式：整頁翻成淺色（data-theme="light" 由 JS 依使用者選擇或系統設定套用） */
+:root[data-theme="light"] {
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --panel2: #e2e8f0;
+  --deep: #f8fafc;
+  --line: #cbd5e1;
+  --text: #0f172a;
+  --muted: #64748b;
+  --accent: #0284c7;
+  --green: #15803d;
+  --red: #b91c1c;
+  --amber: #b45309;
+}
+/* 白模式下毛玻璃晶片改用深色半透明，否則白底上看不見 */
+:root[data-theme="light"] .glass {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+:root[data-theme="light"] .sensor-tag.empty { border-color: #94a3b8; }
+/* 白模式：有底色的元件改用淺亮色系（深底色在白底上太沉） */
+:root[data-theme="light"] button { border-color: #94a3b8; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18); }
+:root[data-theme="light"] button.primary { background: #0284c7; border-color: #0284c7; }
+:root[data-theme="light"] button.toggle.on { background: #059669; border-color: #10b981; }
+:root[data-theme="light"] button.recording { background: #dc2626; border-color: #ef4444; }
+:root[data-theme="light"] .ch-card.pass .ch-badge { background: #dcfce7; color: #15803d; }
+:root[data-theme="light"] .ch-card.fail .ch-badge { background: #fee2e2; color: #b91c1c; }
+:root[data-theme="light"] .adc-box { border-color: #ef4444; background: rgba(239, 68, 68, 0.08); }
+:root[data-theme="light"] .adc-box.done { border-color: #22c55e; background: rgba(34, 197, 94, 0.08); }
+:root[data-theme="light"] .conn-status .dot,
+:root[data-theme="light"] .rec-state .dot { background: #ef4444; }
+:root[data-theme="light"] .conn-status.on .dot,
+:root[data-theme="light"] .rec-state.rec-on .dot { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+
+/* 外觀切換：固定在整個畫面右上角的三顆圓形按鈕（白／黑／系統） */
+.theme-switch {
+  position: fixed; top: 12px; right: 12px; z-index: 1000;
+  display: flex; gap: 8px;
+}
+.theme-btn {
+  width: 38px; height: 38px; border-radius: 50%; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 18px; line-height: 1;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); cursor: pointer;
+}
+.theme-btn:hover { border-color: var(--accent); }
+.theme-btn svg { display: block; }
+/* 單顆按鈕：只顯示目前模式的圖示（data-theme-mode 由 JS 設在 <html> 上） */
+#btnTheme .icon-light, #btnTheme .icon-dark, #btnTheme .icon-system { display: none; }
+html[data-theme-mode="light"] #btnTheme .icon-light { display: block; }
+html[data-theme-mode="dark"] #btnTheme .icon-dark { display: block; }
+html[data-theme-mode="system"] #btnTheme .icon-system { display: block; }
 * { box-sizing: border-box; }
 /* hidden 必須真的隱藏：.row、.chart-env 等自帶 display:flex，
    會蓋掉瀏覽器預設的 [hidden] 隱藏，之前連接方式／GPIB 列
@@ -52,11 +107,14 @@ body {
 .row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .row label { color: var(--muted); white-space: nowrap; }
 .btn-row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-.btn-row .timer-btn { flex: 1 1 0; }
+.btn-row.eq > * { flex: 1 1 0; min-width: 0; }
+.btn-row.eq > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn-row .timer-btn { flex: 1 1 0; min-width: 0; font-size: 12px; padding: 7px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 button {
-  background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+  background: var(--panel2); color: var(--text); border: 1px solid #64748b;
   border-radius: 6px; padding: 7px 14px; cursor: pointer; font-size: 13px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
 }
 button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: 0.4; cursor: not-allowed; }
@@ -68,14 +126,14 @@ button.recording { background: #991b1b; border-color: #ef4444; color: #fff; }
 
 /* SA/HA/SB/HB 電壓顯示：兩列兩欄，比照深色卡風格 */
 .volt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
-.volt-box { background: #0b1220; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; color: var(--muted); }
+.volt-box { background: var(--deep); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; color: var(--muted); }
 .volt-box strong { font-size: 15px; color: var(--text); font-variant-numeric: tabular-nums; }
 #rlInput { width: 88px; padding: 2px 6px; }
 .volt-box.volt-wide { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; }
 #btnRlSet { margin-left: auto; padding: 3px 14px; }
 
 input[type="number"], select {
-  background: #0b1220; color: var(--text); border: 1px solid var(--line);
+  background: var(--deep); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 100%;
 }
 input[type="checkbox"] { accent-color: var(--accent); }
@@ -87,7 +145,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 
 .timer-display {
   font-size: 28px; font-variant-numeric: tabular-nums; text-align: center;
-  background: #0b1220; border-radius: 8px; padding: 8px; letter-spacing: 2px;
+  background: var(--deep); border-radius: 8px; padding: 8px; letter-spacing: 2px;
 }
 .chart-env { display: flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
 .chart-env strong { font-size: 17px; margin: 0 2px; font-variant-numeric: tabular-nums; }
@@ -106,9 +164,9 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .log-head h2 { margin: 0; }
 .ch-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 @media (max-width: 700px) { .ch-grid { grid-template-columns: repeat(2, 1fr); } }
-.ch-spark { width: 100%; height: 44px; display: block; margin-top: 6px; background: #0b1220; border-radius: 4px; }
+.ch-spark { width: 100%; height: 44px; display: block; margin-top: 6px; background: var(--deep); border-radius: 4px; }
 .ch-card {
-  background: #0b1220; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--deep); border: 1px solid var(--line); border-radius: 8px;
   padding: 8px 10px; position: relative; cursor: pointer;
 }
 /* 整張卡關掉主圖線時整張變淡 */
@@ -127,7 +185,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .ch-card .ch-badge.off { background: transparent; border: 1px dashed var(--muted); color: var(--muted); opacity: 0.7; }
 
 .log {
-  height: 150px; overflow-y: auto; background: #0b1220; border-radius: 8px;
+  height: 150px; overflow-y: auto; background: var(--deep); border-radius: 8px;
   padding: 8px 10px; font-family: Consolas, monospace; font-size: 12px; line-height: 1.6;
 }
 .log .t { color: var(--muted); margin-right: 8px; }
@@ -143,7 +201,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 /* Sensor 標籤（僅供對照看，不影響量測）：配深色介面，與通道卡一體；直向排：左欄 A–P、右欄 AA–PP */
 .sensor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: repeat(16, auto); grid-auto-flow: column; gap: 6px; }
 .sensor-tag {
-  background: #0b1220; border: 1px solid var(--line); border-radius: 6px; min-width: 0;
+  background: var(--deep); border: 1px solid var(--line); border-radius: 6px; min-width: 0;
   padding: 2px 8px; display: flex; flex-direction: row; align-items: center; gap: 6px;
 }
 .sensor-tag.empty { border-style: dashed; border-color: #475569; background: transparent; }
