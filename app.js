@@ -90,7 +90,7 @@ const S = {
   sensorTags: {},
 };
 
-const MAXP = 3600;
+const MAXP = 7200;
 function pushBuf(arr, v) { arr.push(v); if (arr.length > MAXP) arr.shift(); }
 
 // M4：連接後無有效資料行的看門狗逾時（毫秒）；模擬面板可引用此常數。
@@ -1097,8 +1097,9 @@ function recordSample(recordSec) {
 }
 
 // 計時開始時自動擷取 R0：取「按下計時前 5 秒」那一刻的原始讀值
-// （單筆即時值，不平均），再以新 R0 重算整條靈敏度緩衝並重畫
-// 主圖。無有效讀值時不動，保留既有 R0（首筆平均值或上次手動設置）。
+// （單筆即時值，不平均）；之後的新資料以新 R0 計算，圖上既有點
+// 維持舊基準（與 CSV 一致）。無有效讀值時不動，保留既有 R0
+// （首筆平均值或上次手動設置）。
 function captureR0FromHistory() {
   if (!S.hasData) { log("自動擷取 R0：尚無資料，保留既有 R0。"); return; }
   const target = performance.now() - 5000;
@@ -1117,12 +1118,7 @@ function captureR0FromHistory() {
   }
   if (!n) { log("自動擷取 R0：計時開始前 5 秒無有效讀值，保留既有 R0。"); return; }
   S.hasR0 = true;
-  for (const ch of S.channels) {
-    if (!S.dataBuf[ch]) continue;
-    S.sensBuf[ch] = S.dataBuf[ch].map((v) => (S.r0[ch] ? v / S.r0[ch] : 1));
-    S.sensBufInv[ch] = S.dataBuf[ch].map((v) => (v ? S.r0[ch] / v : 1));
-  }
-  rebuildMainChart();
+  // 圖與 CSV 一致：既有點維持舊基準、不重算，之後的新資料才用新 R0
   log(`R0 已自動擷取（計時開始前 5 秒即時值，${n} 通道）。`);
 }
 
@@ -1325,7 +1321,7 @@ function refreshSparks() {
     const arr = buf || [];
     const last = arr.length ? arr[arr.length - 1] : NaN;
     const color = segmentColor(ch, last);
-    drawSpark(el.querySelector(".ch-spark"), arr.slice(-120), color);
+    drawSpark(el.querySelector(".ch-spark"), arr.slice(-600), color);
   }
 }
 
@@ -2127,7 +2123,7 @@ function bindEvents() {
     $("btnMode").textContent = isSens ? "靈敏度模式" : "電阻模式";
     $("btnMode").classList.toggle("on", isSens);
     $("chartTitle").textContent = isSens ? `即時監控圖 — 靈敏度 (${S.sensRatio})` : "即時監控圖 — 電阻 (kΩ)";
-    $("btnSensRatio").style.display = isSens ? "" : "none";
+    $("btnSensRatio").style.visibility = isSens ? "visible" : "hidden";
     rebuildMainChart();
     log(`切換為${isSens ? "靈敏度" : "電阻"}模式。`);
   };
@@ -2153,12 +2149,7 @@ function bindEvents() {
       const b = S.dataBuf[ch];
       if (b.length) S.r0[ch] = b[b.length - 1];
     }
-    // 靈敏度緩衝需重算（R/R0 與 R0/R 兩種都算）
-    for (const ch of S.channels) {
-      S.sensBuf[ch] = S.dataBuf[ch].map((v) => (S.r0[ch] ? v / S.r0[ch] : 1));
-      S.sensBufInv[ch] = S.dataBuf[ch].map((v) => (v ? S.r0[ch] / v : 1));
-    }
-    rebuildMainChart(); // R0 變更後立即重畫，舊點也用新 R0
+    // 圖與 CSV 一致：既有點維持舊基準、不重算，之後的新資料才用新 R0
     log("設置 Rair 成功（以目前最新值為基準）。");
   };
 
