@@ -82,6 +82,19 @@ export default {
     if (url.pathname === "/api/report" && request.method === "POST") {
       return handleReport(request, env);
     }
+    // Assets directory is the repo root, so block repo internals that must
+    // never be served: dotfiles/dirs (.git, .env, ...), the Worker source,
+    // and the wrangler config. (.assetsignore also excludes them at deploy
+    // time; this is the runtime backstop.)
+    const p = decodeURIComponent(url.pathname).replace(/\\/g, "/");
+    const lowerP = p.toLowerCase();
+    if (
+      p.split("/").some((seg) => seg.startsWith(".")) ||
+      lowerP === "/worker.js" ||
+      lowerP === "/wrangler.toml"
+    ) {
+      return new Response("Not found", { status: 404 });
+    }
     return env.ASSETS.fetch(request);
   },
 };
