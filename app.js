@@ -1085,12 +1085,13 @@ function recordSample(recordSec) {
   }
 
   const timerSec = currentTimerSec();
-  const row = [recordSec, ...S.channels.map((ch) => (hasSample[ch] ? avg[ch].toFixed(3) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec];
+  const dateTime = fmtDateTime(new Date());
+  const row = [recordSec, ...S.channels.map((ch) => (hasSample[ch] ? avg[ch].toFixed(3) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime];
   S.csvRows.push(row);
   if (S.recording) {
     S.recResRows.push(row);
-    S.recSensRows.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sens[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec]);
-    S.recSensRowsInv.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sensInv[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec]);
+    S.recSensRows.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sens[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime]);
+    S.recSensRowsInv.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sensInv[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime]);
   }
   // 補點期間（S.suppressUI）只寫資料不重畫，最後一點再一次重畫，避免回來時連畫幾百次卡住。
   if (!S.suppressUI) updateLiveUI(avg, S.sensRatio === "R/R0" ? sens : sensInv, avgT, avgH, recordSec);
@@ -1448,6 +1449,11 @@ async function setInstrument(mode) {
 }
 
 /* ---------------- CSV 下載 / 分段存檔 ---------------- */
+// 標準時間欄：本機時間 YYYY-MM-DD HH:mm:ss（24 小時制）
+function fmtDateTime(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
 function csvHeader() {
   if (S.instrument === "keithley") {
     return ["Time(s)", "V_set(V)", "V_meas(V)", "I_meas(A)", "R(Ohm)", "R0(Ohm)",
@@ -1456,7 +1462,7 @@ function csvHeader() {
   if (S.instrument === "agilent") {
     return ["Time(s)", "Function", "Reading", "Unit"];
   }
-  return ["Time(s)", ...S.channels, "TEMP", "HUMD", "Timer(s)"];
+  return ["Time(s)", ...S.channels, "TEMP", "HUMD", "Timer(s)", "DateTime"];
 }
 // CSV 儲存格跳脫（標籤是使用者輸入，可能含逗號／引號）
 function csvCell(v) {
@@ -1468,7 +1474,7 @@ function csvCell(v) {
 function csvLabelRow() {
   if (S.instrument !== "esp32") return null;
   const tags = sensorTags();
-  return ["", ...S.channels.map((ch) => csvCell(tags[ch] || "")), "", "", ""];
+  return ["", ...S.channels.map((ch) => csvCell(tags[ch] || "")), "", "", "", ""];
 }
 function buildCSVText(rows) {
   const labelRow = csvLabelRow();
