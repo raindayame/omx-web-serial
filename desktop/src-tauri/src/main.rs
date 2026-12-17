@@ -93,6 +93,12 @@ fn set_tray_status(app: AppHandle, text: String) {
 }
 
 struct TrayStatus(Mutex<Option<MenuItem<tauri::Wry>>>);
+struct WatermarkItems(Mutex<Vec<CheckMenuItem<tauri::Wry>>>);
+fn sync_watermark(app: &AppHandle, on: bool) {
+    for item in app.state::<WatermarkItems>().0.lock().unwrap().iter() {
+        let _ = item.set_checked(on);
+    }
+}
 
 fn main() {
     tauri::Builder::default()
@@ -107,6 +113,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(TrayStatus(Mutex::new(None)))
+        .manage(WatermarkItems(Mutex::new(Vec::new())))
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
@@ -136,6 +143,7 @@ fn main() {
                     let _ = std::fs::write(settings_path(app), json);
                 }
                 drop(settings);
+                sync_watermark(app, on);
                 let _ = app.emit("watermark-changed", on);
             }
             "menu-settings" => show_window(app, "settings"),
@@ -183,6 +191,7 @@ fn main() {
                 app.state::<AppState>().settings.lock().unwrap().watermark,
                 None::<&str>,
             )?;
+            app.state::<WatermarkItems>().0.lock().unwrap().push(watermark_item.clone());
             let settings_item =
                 MenuItem::with_id(app, "settings", "設定…", true, None::<&str>)?;
             let about_item =
@@ -218,14 +227,18 @@ fn main() {
                 "檢視",
                 true,
                 &[
-                    &CheckMenuItem::with_id(
-                        app,
-                        "menu-watermark",
-                        "顯示浮水印",
-                        true,
-                        app.state::<AppState>().settings.lock().unwrap().watermark,
-                        None::<&str>,
-                    )?,
+                    &{
+                        let item = CheckMenuItem::with_id(
+                            app,
+                            "menu-watermark",
+                            "顯示浮水印",
+                            true,
+                            app.state::<AppState>().settings.lock().unwrap().watermark,
+                            None::<&str>,
+                        )?;
+                        app.state::<WatermarkItems>().0.lock().unwrap().push(item.clone());
+                        item
+                    },
                     &MenuItem::with_id(app, "menu-reload", "重新整理", true, None::<&str>)?,
                 ],
             )?;
@@ -257,6 +270,7 @@ fn main() {
                             let _ = std::fs::write(settings_path(app), json);
                         }
                         drop(settings);
+                        sync_watermark(app, on);
                         let _ = app.emit("watermark-changed", on);
                     }
                     "settings" => show_window(app, "settings"),
