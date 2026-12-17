@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
@@ -112,6 +112,37 @@ fn main() {
             save_settings,
             set_tray_status
         ])
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "menu-open-folder" => {
+                let folder = app.state::<AppState>().settings.lock().unwrap().data_folder.clone();
+                let path = if folder.is_empty() {
+                    app.path().document_dir().unwrap_or_default()
+                } else {
+                    std::path::PathBuf::from(folder)
+                };
+                let _ = std::process::Command::new("explorer").arg(path).spawn();
+            }
+            "menu-reload" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.eval("location.reload()");
+                }
+            }
+            "menu-watermark" => {
+                let state = app.state::<AppState>();
+                let mut settings = state.settings.lock().unwrap();
+                settings.watermark = !settings.watermark;
+                let on = settings.watermark;
+                if let Ok(json) = serde_json::to_string_pretty(&*settings) {
+                    let _ = std::fs::write(settings_path(app), json);
+                }
+                drop(settings);
+                let _ = app.emit("watermark-changed", on);
+            }
+            "menu-settings" => show_window(app, "settings"),
+            "menu-about" => show_window(app, "about"),
+            "menu-quit" => app.exit(0),
+            _ => {}
+        })
         .setup(|app| {
             let settings = load_settings(app.handle());
             let start_minimized = settings.start_minimized;
@@ -170,6 +201,45 @@ fn main() {
                     &quit_item,
                 ],
             )?;
+
+            // Native menu bar: 檔案 / 檢視 / 設定
+            let file_menu = Submenu::with_items(
+                app,
+                "檔案",
+                true,
+                &[
+                    &MenuItem::with_id(app, "menu-open-folder", "開啟儲存資料夾", true, None::<&str>)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &MenuItem::with_id(app, "menu-quit", "結束", true, None::<&str>)?,
+                ],
+            )?;
+            let view_menu = Submenu::with_items(
+                app,
+                "檢視",
+                true,
+                &[
+                    &CheckMenuItem::with_id(
+                        app,
+                        "menu-watermark",
+                        "顯示浮水印",
+                        true,
+                        app.state::<AppState>().settings.lock().unwrap().watermark,
+                        None::<&str>,
+                    )?,
+                    &MenuItem::with_id(app, "menu-reload", "重新整理", true, None::<&str>)?,
+                ],
+            )?;
+            let settings_menu = Submenu::with_items(
+                app,
+                "設定",
+                true,
+                &[
+                    &MenuItem::with_id(app, "menu-settings", "設定…", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "menu-about", "關於 OMX", true, None::<&str>)?,
+                ],
+            )?;
+            let menu_bar = Menu::with_items(app, &[&file_menu, &view_menu, &settings_menu])?;
+            app.set_menu(menu_bar)?;
 
             let _tray = TrayIconBuilder::with_id("omx-tray")
                 .icon(app.default_window_icon().unwrap().clone())
