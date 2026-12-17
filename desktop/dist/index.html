@@ -298,5 +298,5 @@ wmStyle.textContent="body.no-watermark::after{display:none}";
 document.head.appendChild(wmStyle);
 window.__TAURI__.core.invoke("get_settings").then(s=>applyWatermark(s.watermark!==false)).catch(()=>{});
 window.__TAURI__.event.listen("watermark-changed", e=>applyWatermark(e.payload));
-</script><script src="layout.js"></script></body>
+</script></body>
 </html>
