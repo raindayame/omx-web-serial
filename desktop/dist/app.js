@@ -2348,7 +2348,7 @@ function loadSettings() {
   if (c.instrument === "keithley" || c.instrument === "esp32" || c.instrument === "agilent") {
     // 先套用儀器（會重建鮑率選項），再套用其他設定
     S.instrument = c.instrument;
-    $("instSel").value = c.instrument;
+    c.instrument = "esp32"; $("instSel").value = "esp32";
     applyInstrumentUI(c.instrument);
   }
   if (c.baud && BAUDS[S.instrument].includes(c.baud)) $("baudSel").value = c.baud;

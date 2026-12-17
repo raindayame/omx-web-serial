@@ -21,12 +21,10 @@
         <h2>連線</h2>
         <div class="conn-status glass" id="connStatus"><span class="dot"></span><span id="connText">未連線</span></div>
       </div>
-      <div class="row">
+      <div class="row" hidden>
         <label>儀器</label>
         <select id="instSel">
           <option value="esp32" selected>ESP32</option>
-          <option value="keithley">Keithley 2400</option>
-          <option value="agilent">Agilent 34401A</option>
         </select>
       </div>
       <div class="row" id="connModeRow" hidden>
@@ -124,7 +122,7 @@
     <section class="card">
       <div class="log-head">
         <h2>日誌</h2>
-        <div><button id="btnReport">回報</button> <span id="reportStatus" class="muted"></span></div>
+        <div hidden><button id="btnReport">回報</button> <span id="reportStatus" class="muted"></span></div>
       </div>
       <div class="log" id="logBox"></div>
     </section>
