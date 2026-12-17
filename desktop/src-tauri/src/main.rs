@@ -1,0 +1,237 @@
+// Copyright (c) 2026 沃邁克科技股份有限公司 (OMX, Odor Micro eXplorer Technology Co., Ltd.) and Z.H.S
+// SPDX-License-Identifier: MIT
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_autostart::ManagerExt;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Settings {
+    autostart: bool,
+    close_to_tray: bool,
+    start_minimized: bool,
+    auto_update: bool,
+    data_folder: String,
+    #[serde(default = "default_true")]
+    watermark: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            close_to_tray: true,
+            start_minimized: false,
+            auto_update: true,
+            data_folder: String::new(),
+            watermark: true,
+        }
+    }
+}
+
+struct AppState {
+    settings: Mutex<Settings>,
+}
+
+fn settings_path(app: &AppHandle) -> std::path::PathBuf {
+    let dir = app.path().app_config_dir().expect("config dir");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("settings.json")
+}
+
+fn load_settings(app: &AppHandle) -> Settings {
+    std::fs::read_to_string(settings_path(app))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn show_window(app: &AppHandle, label: &str) {
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> Settings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) {
+    if settings.autostart {
+        let _ = app.autolaunch().enable();
+    } else {
+        let _ = app.autolaunch().disable();
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&settings) {
+        let _ = std::fs::write(settings_path(&app), json);
+    }
+    *state.settings.lock().unwrap() = settings;
+}
+
+#[tauri::command]
+fn set_tray_status(app: AppHandle, text: String) {
+    if let Some(tray) = app.tray_by_id("omx-tray") {
+        let _ = tray.set_tooltip(Some(format!("OMX 量測 — {text}")));
+    }
+    if let Some(item) = app.state::<TrayStatus>().0.lock().unwrap().as_ref() {
+        let _ = item.set_text(&text);
+    }
+}
+
+struct TrayStatus(Mutex<Option<MenuItem<tauri::Wry>>>);
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app, "main");
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .manage(TrayStatus(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            set_tray_status
+        ])
+        .setup(|app| {
+            let settings = load_settings(app.handle());
+            let start_minimized = settings.start_minimized;
+            app.manage(AppState {
+                settings: Mutex::new(settings),
+            });
+
+            // Settings / About windows (hidden until opened from tray)
+            WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+                .title("OMX 設定")
+                .inner_size(420.0, 520.0)
+                .resizable(false)
+                .visible(false)
+                .build()?;
+            WebviewWindowBuilder::new(app, "about", WebviewUrl::App("about.html".into()))
+                .title("關於 OMX")
+                .inner_size(400.0, 560.0)
+                .resizable(false)
+                .visible(false)
+                .build()?;
+
+            if start_minimized {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+
+            let open_item =
+                MenuItem::with_id(app, "open", "開啟 OMX 量測頁", true, None::<&str>)?;
+            let status_item =
+                MenuItem::with_id(app, "status", "執行中", false, None::<&str>)?;
+            *app.state::<TrayStatus>().0.lock().unwrap() = Some(status_item.clone());
+            let watermark_item = CheckMenuItem::with_id(
+                app,
+                "watermark",
+                "顯示浮水印",
+                true,
+                app.state::<AppState>().settings.lock().unwrap().watermark,
+                None::<&str>,
+            )?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "設定…", true, None::<&str>)?;
+            let about_item =
+                MenuItem::with_id(app, "about", "關於 OMX", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "結束", true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &status_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &watermark_item,
+                    &settings_item,
+                    &about_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit_item,
+                ],
+            )?;
+
+            let _tray = TrayIconBuilder::with_id("omx-tray")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("OMX 量測")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => show_window(app, "main"),
+                    "watermark" => {
+                        let state = app.state::<AppState>();
+                        let mut settings = state.settings.lock().unwrap();
+                        settings.watermark = !settings.watermark;
+                        let on = settings.watermark;
+                        if let Ok(json) = serde_json::to_string_pretty(&*settings) {
+                            let _ = std::fs::write(settings_path(app), json);
+                        }
+                        drop(settings);
+                        let _ = app.emit("watermark-changed", on);
+                    }
+                    "settings" => show_window(app, "settings"),
+                    "about" => show_window(app, "about"),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_window(tray.app_handle(), "main");
+                    }
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "main" => {
+                        let close_to_tray = window
+                            .app_handle()
+                            .state::<AppState>()
+                            .settings
+                            .lock()
+                            .unwrap()
+                            .close_to_tray;
+                        if close_to_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        } else {
+                            window.app_handle().exit(0);
+                        }
+                    }
+                    _ => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running OMX");
+}

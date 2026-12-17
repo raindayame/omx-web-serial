@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OMX Web Serial — 氣體感測量測</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" type="image/png" href="logo.png"><style>body::after{content:"";position:fixed;right:18px;bottom:14px;width:260px;height:78px;background:url(logo.png) no-repeat right bottom/contain;opacity:.50;pointer-events:none;z-index:0}.layout{position:relative;z-index:1}</style></head>
+<body>
+<div class="theme-switch" role="group" aria-label="外觀模式">
+  <button id="btnTheme" class="theme-btn" title="外觀模式：點按切換"><svg class="icon-light" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.2" y1="4.2" x2="5.6" y2="5.6"/><line x1="18.4" y1="18.4" x2="19.8" y2="19.8"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.2" y1="19.8" x2="5.6" y2="18.4"/><line x1="18.4" y1="5.6" x2="19.8" y2="4.2"/></svg><svg class="icon-dark" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><svg class="icon-system" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>
+</div>
+<div class="layout">
+  <div class="layout">
+  <aside class="sidebar sidebar-left">
+<section class="card">
+      <div class="ch-head">
+        <h2>連線</h2>
+        <div class="conn-status glass" id="connStatus"><span class="dot"></span><span id="connText">未連線</span></div>
+      </div>
+      <div class="row">
+        <label>儀器</label>
+        <select id="instSel">
+          <option value="esp32" selected>ESP32</option>
+          <option value="keithley">Keithley 2400</option>
+          <option value="agilent">Agilent 34401A</option>
+        </select>
+      </div>
+      <div class="row" id="connModeRow" hidden>
+        <label>連接方式</label>
+        <select id="connModeSel">
+          <option value="serial" selected>RS-232 直連</option>
+          <option value="gpib">GPIB 橋接</option>
+        </select>
+      </div>
+      <div class="row" id="gpibRow" hidden>
+        <label>GPIB 位址</label>
+        <input type="text" id="gpibAddr" value="GPIB0::24::INSTR" spellcheck="false" style="flex:1;min-width:0">
+        <button id="btnGpibLaunch" title="透過 keithley-bridge:// 協定啟動本機橋接程式（需先執行 install_protocol.bat 註冊一次）">啟動橋接</button>
+      </div>
+      <div class="row" id="baudRow">
+        <label>鮑率</label>
+        <select id="baudSel">
+          <option value="9600">9600</option>
+          <option value="115200" selected>115200</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>平均秒數</label>
+        <input type="number" id="intervalInput" value="1" min="1" max="3600">
+      </div>
+      <div class="btn-row eq">
+        <button id="btnConnect" class="primary">連接 COM</button>
+        <button id="btnDisconnect" disabled>斷開並換裝置</button>
+      </div>
+    </section>
+
+<section class="card" id="sensorCard">
+      <div class="ch-head">
+        <h2>Sensor</h2>
+        <button id="btnSensorReset" class="sensor-reset" title="把標籤改回預設">還原預設</button>
+      </div>
+      <div class="sensor-grid" id="sensorGrid"></div>
+    </section>
+
+<section class="card">
+      <h2>自動分段存檔</h2>
+      <div class="btn-row eq">
+        <button id="btnPickDir">選擇儲存資料夾</button>
+        <span id="dirName" class="muted glass">未選擇</span>
+      </div>
+      <div class="btn-row eq" id="recRow">
+        <button id="btnRecToggle">開始記錄</button>
+        <span id="recState" class="rec-state glass"><span class="dot"></span><span id="recText">未記錄</span></span>
+      </div>
+      <div class="row">
+        <label>分段間隔</label>
+        <select id="segSel">
+          <option value="0" selected>關閉</option>
+          <option value="300000">5 分鐘</option>
+          <option value="900000">15 分鐘</option>
+          <option value="1800000">30 分鐘</option>
+        </select>
+      </div>
+    </section>
+
+<section class="card" id="toolsCard" hidden>
+      <h2>資料分析工具</h2>
+      <div class="btn-row" style="flex-direction:column;align-items:stretch">
+        <a href="tools/log-response-ln/"><button style="width:100%">電壓－濃度統計分析</button></a>
+        <a href="tools/gas-wave-analyzer/"><button style="width:100%">Gas Wave Analyzer</button></a>
+        <a href="tools/ethanol-prediction/"><button style="width:100%">乙醇多電壓濃度預測</button></a>
+      </div>
+    </section>
+  </aside>
+
+<main class="main">
+    <section class="card chart-card">
+      <div class="chart-head">
+        <h2 id="chartTitle">即時監控圖 — 電阻 (kΩ)</h2>
+        <div class="chart-env glass" id="chartEnv"><span class="muted">溫度</span><strong id="modTemp">--</strong> ℃<span class="muted">濕度</span><strong id="modHumd">--</strong> %</div>
+        <button id="btnMode" class="toggle">電阻模式</button>
+        <button id="btnSensRatio" class="toggle" style="visibility:hidden">R/R0</button>
+        <button id="btnR0">設置 Rair</button>
+        <button id="btnLegend" class="toggle">標籤：線尾</button>
+        <div class="legend" id="chartLegend" style="display:none"></div>
+      </div>
+      <canvas id="mainChart"></canvas>
+      <div class="chart-foot muted" id="chartInfo">等待資料…</div>
+    </section>
+
+    <section class="card">
+      <div class="ch-head">
+        <h2>通道 <span id="chPageLabel"></span></h2>
+        <div class="btn-row">
+          <button id="btnChPrev">◀ 1–16</button>
+          <button id="btnChNext">17–32 ▶</button>
+          <button id="btnChAll">1–32</button>
+        </div>
+      </div>
+      <div class="ch-grid" id="chGrid"></div>
+    </section>
+
+    <section class="card">
+      <div class="log-head">
+        <h2>日誌</h2>
+        <div><button id="btnReport">回報</button> <span id="reportStatus" class="muted"></span></div>
+      </div>
+      <div class="log" id="logBox"></div>
+    </section>
+  </main>
+
+  <aside class="sidebar sidebar-right">
+<section class="card" id="kCard" hidden>
+      <h2>Keithley 2400 控制</h2>
+      <div class="row">
+        <label>設定電壓</label>
+        <input type="number" id="kVolt" value="1.0" min="0" max="5" step="0.1">
+        <span class="muted">V</span>
+        <button id="btnKVolt">套用</button>
+      </div>
+      <div class="row">
+        <label>Compliance</label>
+        <input type="number" id="kComp" value="0.1" min="0.001" max="1" step="0.01">
+        <span class="muted">A</span>
+      </div>
+      <div class="btn-row">
+        <button id="btnKOutput" class="primary">Output ON</button>
+        <button id="btnKPause">暫停記錄</button>
+      </div>
+      <div class="row">
+        <label>R0 取樣數</label>
+        <input type="number" id="kBaseN" value="10" min="1" max="120">
+        <button id="btnKBase">設置 Rair</button>
+      </div>
+      <div class="k-live" id="kLive">
+        <div><span class="muted">V 量測</span><strong id="kV">--</strong> V</div>
+        <div><span class="muted">I 量測</span><strong id="kI">--</strong> A</div>
+        <div><span class="muted">R</span><strong id="kR">--</strong> Ω</div>
+        <div><span class="muted">R0</span><strong id="kR0">--</strong> Ω</div>
+        <div><span class="muted">R0/R</span><strong id="kResp0">--</strong></div>
+        <div><span class="muted">R/R0</span><strong id="kResp1">--</strong></div>
+        <div><span class="muted">ΔR/R0</span><strong id="kResp2">--</strong> %</div>
+        <div><span class="muted">ΔR/R</span><strong id="kResp3">--</strong> %</div>
+      </div>
+      <div class="btn-row">
+        <button id="btnKExcel">匯出 Excel</button>
+      </div>
+    </section>
+
+<section class="card" id="aCard" hidden>
+      <h2>Agilent 34401A 控制</h2>
+      <div class="row">
+        <label>量測功能</label>
+        <select id="aFunc">
+          <option value="VOLT:DC" selected>DC 電壓</option>
+          <option value="CURR:DC">DC 電流</option>
+          <option value="RES">電阻 2 線</option>
+          <option value="FRES">電阻 4 線</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>檔位</label>
+        <select id="aRange"></select>
+      </div>
+      <div class="row">
+        <label>NPLC</label>
+        <select id="aNplc">
+          <option value="0.02">0.02</option>
+          <option value="0.2">0.2</option>
+          <option value="1">1</option>
+          <option value="10" selected>10</option>
+          <option value="100">100</option>
+        </select>
+      </div>
+      <div class="btn-row">
+        <button id="btnAApply">套用設定</button>
+        <button id="btnAMeasure" class="primary">開始量測</button>
+      </div>
+      <div class="k-live" id="aLive">
+        <div><span class="muted">讀值</span><strong id="aVal">--</strong> <span id="aUnit">V</span></div>
+        <div><span class="muted">功能</span><strong id="aFuncLabel">DCV</strong></div>
+      </div>
+      <div class="btn-row">
+        <button id="btnAExcel">匯出 Excel</button>
+      </div>
+    </section>
+
+<section class="card" id="measCard">
+      <h2>Timer</h2>
+      <div class="btn-row eq">
+        <button id="btnTimerToggle" class="timer-btn">計時開始</button>
+        <button id="btnTimerStartR0" class="timer-btn">計時開始，設置Rair</button>
+      </div>
+      <div class="timer-display" id="timerDisplay">00:00:00</div>
+    </section>
+
+<section class="card" id="adcCard">
+      <h2>ADC 校正</h2>
+      <div class="row">
+        <label>自動校正通道</label>
+        <select id="autoCalCh" style="background:#dbeafe;color:#111827">
+          <option style="background:#dbeafe;color:#111827">A</option><option style="background:#dbeafe;color:#111827">B</option><option style="background:#dbeafe;color:#111827">C</option><option style="background:#dbeafe;color:#111827">D</option>
+          <option style="background:#dcfce7;color:#111827">E</option><option style="background:#dcfce7;color:#111827">F</option><option style="background:#dcfce7;color:#111827">G</option><option style="background:#dcfce7;color:#111827">H</option>
+          <option style="background:#fef3c7;color:#111827">I</option><option style="background:#fef3c7;color:#111827">J</option><option style="background:#fef3c7;color:#111827">K</option><option style="background:#fef3c7;color:#111827">L</option>
+          <option style="background:#fce7f3;color:#111827">M</option><option style="background:#fce7f3;color:#111827">N</option><option style="background:#fce7f3;color:#111827">O</option><option style="background:#fce7f3;color:#111827">P</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>校正電阻 (kΩ)</label>
+        <input type="number" id="autoCalR" value="50" step="any">
+      </div>
+      <div class="btn-row">
+        <button id="btnAutoCal">自動校正</button>
+        <span id="autoCalState" class="muted"></span>
+      </div>
+      <div class="btn-row" id="adcCalRow">
+        <span class="adc-box" id="adcCal1">ADC1</span>
+        <span class="adc-box" id="adcCal2">ADC2</span>
+        <span class="adc-box" id="adcCal3">ADC3</span>
+        <span class="adc-box" id="adcCal4">ADC4</span>
+        <span class="adc-box" id="adcCal5">ADC5</span>
+        <span class="adc-box" id="adcCal6">ADC6</span>
+        <span class="adc-box" id="adcCal7">ADC7</span>
+        <span class="adc-box" id="adcCal8">ADC8</span>
+      </div>
+      <div class="volt-grid" id="voltGrid">
+        <div class="volt-box">SA: <strong id="voltSA">—</strong> V</div>
+        <div class="volt-box">HA: <strong id="voltHA">—</strong> V</div>
+        <div class="volt-box">SB: <strong id="voltSB">—</strong> V</div>
+        <div class="volt-box">HB: <strong id="voltHB">—</strong> V</div>
+        <div class="volt-box volt-wide">RL: <input type="number" id="rlInput" value="47000" step="any" min="1"> Ω<button id="btnRlSet">設置</button></div>
+      </div>
+    </section>
+
+<section class="card">
+      <h2>通道判定規則</h2>
+      <div class="row">
+        <label><input type="checkbox" id="ruleResEn"> 電阻啟用</label>
+      </div>
+      <div class="row">
+        <input type="number" id="ruleResMin" value="0" step="any" placeholder="下限">
+        <span>~</span>
+        <input type="number" id="ruleResMax" value="1000" step="any" placeholder="上限">
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="ruleSensEn"> 靈敏度啟用</label>
+      </div>
+      <div class="row">
+        <input type="number" id="ruleSensMin" value="0" step="any" placeholder="下限">
+        <span>~</span>
+        <input type="number" id="ruleSensMax" value="5" step="any" placeholder="上限">
+      </div>
+    </section>
+
+  </aside>
+</div>
+</div>
+
+<script src="chart.js"></script>
+<script src="app.js"></script>
+<script>
+// Report measuring state to the tray menu status line.
+setInterval(() => {
+  try {
+    const t = document.getElementById("timerDisplay");
+    const txt = t && t.textContent !== "00:00:00" ? "量測中 " + t.textContent : "執行中";
+    if (window.__lastTrayStatus !== txt) {
+      window.__lastTrayStatus = txt;
+      window.__TAURI__.core.invoke("set_tray_status", { text: txt });
+    }
+  } catch (e) {}
+}, 1000);
+</script><script>
+async function applyWatermark(on){
+  document.body.classList.toggle("no-watermark", !on);
+}
+const wmStyle=document.createElement("style");
+wmStyle.textContent="body.no-watermark::after{display:none}";
+document.head.appendChild(wmStyle);
+window.__TAURI__.core.invoke("get_settings").then(s=>applyWatermark(s.watermark!==false)).catch(()=>{});
+window.__TAURI__.event.listen("watermark-changed", e=>applyWatermark(e.payload));
+</script></body>
+</html>

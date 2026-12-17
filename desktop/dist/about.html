@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-TW"><head><meta charset="utf-8"><title>關於 OMX</title>
+<style>
+body{font-family:"Microsoft JhengHei",sans-serif;margin:32px 24px;color:#1c1917;background:#faf7f2;text-align:center}
+img{width:240px}
+h1{font-size:22px;margin:18px 0 4px}
+.ver{color:#57534e;margin:2px 0}
+.desc{color:#57534e;margin:10px 0 22px}
+.tech{color:#a8a29e;font-size:13px;line-height:1.7}
+button{margin-top:20px;padding:9px 22px;border:none;border-radius:8px;background:#0e7490;color:#fff;font-size:15px;cursor:pointer}
+button:disabled{background:#a8a29e}
+#msg{margin-top:12px;color:#57534e;font-size:14px;min-height:20px}
+</style></head><body>
+<img src="logo.png" alt="OMX">
+<h1>OMX 量測</h1>
+<p class="ver">版本 v1.0.1</p>
+<p class="desc">氣體感測器量測軟體</p>
+<p class="tech">介面版本 2026-12-16<br>離線版，量測不需網路</p>
+<button id="check">檢查更新</button>
+<p id="msg"></p>
+<script>
+const msg = document.getElementById("msg");
+document.getElementById("check").addEventListener("click", async (e) => {
+  e.target.disabled = true; msg.textContent = "檢查中…";
+  try {
+    const update = await window.__TAURI__.updater.check();
+    if (!update) { msg.textContent = "已是最新版"; }
+    else {
+      msg.textContent = `發現新版 v${update.version}，下載中…`;
+      await update.downloadAndInstall();
+      msg.textContent = "更新完成，重新啟動中…";
+      await window.__TAURI__.process.relaunch();
+    }
+  } catch (err) { msg.textContent = "無法檢查更新（可能無網路）"; }
+  e.target.disabled = false;
+});
+</script><div style="color:#888;font-size:12px;margin-top:14px;text-align:center">Copyright © 2026 沃邁克科技股份有限公司 (OMX, Odor Micro eXplorer Technology Co., Ltd.) and Z.H.S<br>MIT License</div></body></html>

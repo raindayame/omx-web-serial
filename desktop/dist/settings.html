@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-TW"><head><meta charset="utf-8"><title>OMX 設定</title>
+<style>
+body{font-family:"Microsoft JhengHei",sans-serif;margin:24px;color:#1c1917;background:#faf7f2}
+h1{font-size:20px;margin:0 0 18px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #e8ded2}
+label{font-size:15px}
+input[type=checkbox]{width:20px;height:20px;accent-color:#0e7490}
+.folder{display:flex;gap:8px;margin-top:8px}
+.folder input{flex:1;padding:7px;border:1px solid #d6d3d1;border-radius:6px;background:#fff}
+button{padding:7px 14px;border:1px solid #d6d3d1;border-radius:6px;background:#fff;cursor:pointer}
+.note{color:#78716c;font-size:13px;margin-top:16px}
+</style></head><body>
+<h1>設定</h1>
+<div class="row"><label>開機自動啟動</label><input type="checkbox" id="autostart"></div>
+<div class="row"><label>按 X 縮到系統匣</label><input type="checkbox" id="close_to_tray"></div>
+<div class="row"><label>啟動時最小化到系統匣</label><input type="checkbox" id="start_minimized"></div>
+<div class="row"><label>自動檢查更新</label><input type="checkbox" id="auto_update"></div>
+<div style="padding:12px 0">
+<label>預設儲存資料夾</label>
+<div class="folder"><input id="data_folder" readonly placeholder="未設定"><button id="browse">瀏覽…</button></div>
+</div>
+<p class="note">外觀跟隨主介面（白／黑／系統）。變更立即生效。</p>
+<script>
+const invoke = window.__TAURI__.core.invoke;
+let s = {};
+async function load(){
+  s = await invoke("get_settings");
+  for (const k of ["autostart","close_to_tray","start_minimized","auto_update"])
+    document.getElementById(k).checked = !!s[k];
+  document.getElementById("data_folder").value = s.data_folder || "";
+}
+async function save(){ await invoke("save_settings", {settings: s}); }
+for (const k of ["autostart","close_to_tray","start_minimized","auto_update"])
+  document.getElementById(k).addEventListener("change", e => { s[k] = e.target.checked; save(); });
+document.getElementById("browse").addEventListener("click", async () => {
+  const dir = await window.__TAURI__.dialog.open({directory: true});
+  if (dir) { s.data_folder = dir; document.getElementById("data_folder").value = dir; save(); }
+});
+load();
+</script></body></html>
