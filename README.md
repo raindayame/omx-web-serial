@@ -46,3 +46,12 @@ python3 -m http.server 8901
 ```bash
 npx wrangler pages deploy . --project-name omx-web-serial
 ```
+
+## 授權
+
+Copyright © 2026 沃邁克科技股份有限公司 (OMX, Odor Micro eXplorer Technology Co., Ltd.) and Z.H.S
+
+本軟體以 MIT License 授權，詳見 [LICENSE](LICENSE)。
+授權範圍僅限本 repo 的軟體，不含 OMX 名稱、logo 商標，以及硬體設計、韌體與製程。
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.

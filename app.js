@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 沃邁克科技股份有限公司 (OMX, Odor Micro eXplorer Technology Co., Ltd.) and Z.H.S
+   SPDX-License-Identifier: MIT */
 /* OMX Web Serial — 純前端 ESP32 氣體感測量測
  * 協定（對應 device_service.py）:
  *  - 115200 baud，UTF-8 文字行

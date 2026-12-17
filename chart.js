@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 沃邁克科技股份有限公司 (OMX, Odor Micro eXplorer Technology Co., Ltd.) and Z.H.S
+   SPDX-License-Identifier: MIT */
 /* Canvas 圖表渲染：即時跟隨、滾輪縮放 X／Y 軸、拖曳平移、多通道、每通道固定色＋NO PASS 變灰 */
 "use strict";
 
