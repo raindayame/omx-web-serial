@@ -2279,12 +2279,13 @@ function drawTimer() {
 const SENSOR_CHS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ", "KK", "LL", "MM", "NN", "OO", "PP"];
 const SENSOR_DEFAULTS = { A: "CO", B: "NO2", C: "H2S", D: "", E: "CH4", F: "EtOH", G: "CH2-4", H: "H2", I: "VOCs", J: "NH3", K: "", L: "", M: "", N: "", O: "", P: "", AA: "", BB: "", CC: "", DD: "", EE: "", FF: "", GG: "", HH: "", II: "", JJ: "", KK: "", LL: "", MM: "", NN: "", OO: "", PP: "" };
 const SUB_DIGITS = { "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉" };
-function sensorSub(s) { return String(s).replace(/\d/g, d => SUB_DIGITS[d] || d); }
+const SUB_TO_DIGIT = Object.fromEntries(Object.entries(SUB_DIGITS).map(([d,sub])=>[sub,d]));
+function sensorSub(s) { return String(s).replace(/[₀-₉]/g, c => SUB_TO_DIGIT[c] || c); }
 function sensorTags() {
   const t = {};
   for (const ch of SENSOR_CHS) {
     const v = S.sensorTags && S.sensorTags[ch];
-    t[ch] = typeof v === "string" ? v : (SENSOR_DEFAULTS[ch] || "");
+    t[ch] = typeof v === "string" ? sensorSub(v) : (SENSOR_DEFAULTS[ch] || "");
   }
   return t;
 }
