@@ -60,7 +60,7 @@ const S = {
   // M7：下載模式下已觸發過一次下載、但尚未確認寫入成功的分段列，
   // 下次分段會再隨新資料一併下載一次，之後才丟棄。
   prevDownloadRows: [], downloadWarned: false,
-  timerSec: 0, timerRunning: false, timerStartMs: 0, timerAccumMs: 0,
+  timerSec: 0, timerRunning: false, timerStartMs: 0, timerAccumMs: 0, measureGas: null, measureConc: null,
   // M2：螢幕 Wake Lock（背景分頁防休眠）；M4：無資料看門狗計時器
   wakeLock: null, noDataTimer: null,
   // M5：自動重連時 VID/PID 無法確認的埠，需等 ESP32 資料驗證通過才算成功
@@ -1086,7 +1086,7 @@ function recordSample(recordSec) {
     if (hasSample[ch]) mainChart.setAutoHidden(ch, avg[ch] === 0);
   }
 
-  const timerSec = currentTimerSec();
+  const timerSec = S.measureGas ? (S.measureConc ?? "") : currentTimerSec();
   const dateTime = fmtDateTime(new Date());
   const row = [recordSec, ...S.channels.map((ch) => (hasSample[ch] ? avg[ch].toFixed(3) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime];
   S.csvRows.push(row);
@@ -1464,7 +1464,7 @@ function csvHeader() {
   if (S.instrument === "agilent") {
     return ["Time(s)", "Function", "Reading", "Unit"];
   }
-  return ["Time(s)", ...S.channels, "TEMP", "HUMD", "Timer(s)", "DateTime"];
+  return ["Time(s)", ...S.channels, "TEMP", "HUMD", S.measureGas ? "濃度(ppm/c.c.)" : "Timer(s)", "DateTime"];
 }
 // CSV 儲存格跳脫（標籤是使用者輸入，可能含逗號／引號）
 function csvCell(v) {
@@ -1476,7 +1476,7 @@ function csvCell(v) {
 function csvLabelRow() {
   if (S.instrument !== "esp32") return null;
   const tags = sensorTags();
-  return ["", ...S.channels.map((ch) => csvCell(tags[ch] || "")), "", "", "", ""];
+  return ["", ...S.channels.map((ch) => csvCell(tags[ch] || "")), "", "", S.measureGas || "", ""];
 }
 function buildCSVText(rows) {
   const labelRow = csvLabelRow();
@@ -2175,6 +2175,13 @@ function bindEvents() {
     log("開始手動記錄。");
   };
 
+  window.__omxMeasure = {
+    set(gas, conc) { S.measureGas = gas; S.measureConc = conc; },
+    clear() { S.measureGas = null; S.measureConc = null; },
+    async startRecord() { if (!S.recording) await $("btnRecToggle").onclick(); return S.recording; },
+    stopRecord() { if (S.recording) stopRecording(true); },
+    setRair() { $("btnR0").onclick(); },
+  };
   // M2：碼表改以 performance.now() 時間戳計時，不再數 setInterval tick，
   // 背景分頁計時器被節流也不會落後——回來時由時間戳直接算出正確秒數。
   // 開始／歸零：兩顆按鈕在計時跑著時都是「歸零」，在哪邊按就在哪邊歸零；
