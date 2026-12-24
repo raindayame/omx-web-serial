@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261224b">
+<link rel="stylesheet" href="styles.css?v=20261224c">
 </head>
 <body>
 <div class="theme-switch" role="group" aria-label="外觀模式">
@@ -283,10 +283,10 @@
       <div class="mm-bar"><i id="mmBar"></i></div>
       <div id="mmSetup">
         <div class="row"><label>氣體</label><select id="mmGas"><option>H2</option><option>NH3</option><option>NO2</option><option>Ethanol</option><option>CO</option><option>H2S</option><option>SO2</option><option>C2H4</option><option>CH4</option></select></div>
-        <div class="row"><label>濃度序列 ppm/c.c.</label><input id="mmConcs" value="50, 100, 150, 200, 250, 500, 800"></div>
+        <div class="row"><label>濃度 ppm/c.c.</label><input id="mmConcs" value="50, 100, 150, 200, 250, 500, 800"></div>
         <div class="row"><label>背景等待 s</label><input type="number" id="mmBg" value="10"></div>
-        <div class="row"><label>打氣體預計 s</label><input type="number" id="mmGasSec" value="60"></div>
-        <div class="row"><label>排氣預計 s</label><input type="number" id="mmPurgeSec" value="60"></div>
+        <div class="row"><label>吸附時間 s</label><input type="number" id="mmGasSec" value="180"></div>
+        <div class="row"><label>脫附時間 s</label><input type="number" id="mmPurgeSec" value="180"></div>
       </div>
       <div class="mm-title" id="mmTitle">設置 Recipe</div>
       <div class="mm-count" id="mmCount">--:--</div>
@@ -304,7 +304,7 @@
 </div>
 
 <script src="chart.js"></script>
-<script src="app.js?v=20261224b"></script>
-<script src="measure.js?v=20261224b"></script>
+<script src="app.js?v=20261224c"></script>
+<script src="measure.js?v=20261224c"></script>
 </body>
 </html>

@@ -5,12 +5,12 @@ const $=id=>document.getElementById(id);
 const btn=$('btnMeasureMode'),card=$('measureCard');
 const replaced=[$('measCard'),$('adcCard'),$('ruleCard')].filter(Boolean);
 let active=false,state='setup',timer=null,remain=0,planned=0,paused=false,deadline=0;
-let recipe={gas:'H2',concs:[],bg:10,gasSec:60,purgeSec:60};
+let recipe={gas:'H2',concs:[],bg:10,gasSec:180,purgeSec:180};
 let seg=0,segments=[],cur=null;
 const ML100={H2:55.0427,NO2:180.15,NH3:53.81,H2S:178.82,CO:8.9689};
 function concLabel(gas,conc){const ml=ML100[gas];return ml?`${conc} ppm/${(ml*conc/100).toFixed(2)} ml`:`${conc} ppm/c.c.`;}
-let saved=null;try{saved=JSON.parse(localStorage.getItem('omxMeasureRecipe')||'null');}catch(e){}
-if(saved){$('mmGas').value=saved.gas??'H2';$('mmConcs').value=saved.concs??'';$('mmBg').value=saved.bg??10;$('mmGasSec').value=saved.gasSec??60;$('mmPurgeSec').value=saved.purgeSec??60;}
+let saved=null;try{saved=JSON.parse(localStorage.getItem('omxMeasureRecipe2')||'null');}catch(e){}
+if(saved){$('mmGas').value=saved.gas??'H2';$('mmConcs').value=saved.concs??'';$('mmBg').value=saved.bg??10;$('mmGasSec').value=saved.gasSec??180;$('mmPurgeSec').value=saved.purgeSec??180;}
 function fmt(s){const sign=s<0?'+':'';s=Math.abs(s);return sign+String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
 function now(){return new Date().toTimeString().slice(0,8);}
 function stamp(){return{at:now(),iso:new Date().toISOString()};}
@@ -40,9 +40,9 @@ function beginSeg(){cur={conc:recipe.concs[seg],gasAt:null,gasAtIso:null,purgeAt
 function advance(){
   if(state==='setup'){
     recipe={gas:$('mmGas').value.trim()||'氣體',concs:$('mmConcs').value.split(/[,，\s]+/).map(Number).filter(x=>Number.isFinite(x)&&x>0),
-      bg:sec($('mmBg').value,10),gasSec:sec($('mmGasSec').value,60),purgeSec:sec($('mmPurgeSec').value,60)};
+      bg:sec($('mmBg').value,10),gasSec:sec($('mmGasSec').value,180),purgeSec:sec($('mmPurgeSec').value,180)};
     if(!recipe.concs.length){alert('請輸入濃度序列');return;}
-    localStorage.setItem('omxMeasureRecipe',JSON.stringify({gas:recipe.gas,concs:$('mmConcs').value,bg:recipe.bg,gasSec:recipe.gasSec,purgeSec:recipe.purgeSec}));
+    localStorage.setItem('omxMeasureRecipe2',JSON.stringify({gas:recipe.gas,concs:$('mmConcs').value,bg:recipe.bg,gasSec:recipe.gasSec,purgeSec:recipe.purgeSec}));
     seg=0;segments=[];beginSeg();state='background';startCount(recipe.bg);
     if(window.__omxMeasure){window.__omxMeasure.set(recipe.gas,0);window.__omxMeasure.startRecord();}
   }else if(state==='background'){if(window.__omxMeasure){window.__omxMeasure.setRair();window.__omxMeasure.set(recipe.gas,recipe.concs[seg]);}const t=stamp();cur.gasAt=t.at;cur.gasAtIso=t.iso;state='wait_gas';startCount(recipe.gasSec);}
