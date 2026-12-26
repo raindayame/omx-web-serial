@@ -46,7 +46,7 @@ function advance(){
     seg=0;segments=[];beginSeg();state='background';startCount(recipe.bg);
     if(window.__omxMeasure){window.__omxMeasure.set(recipe.gas,0);window.__omxMeasure.startRecord();}
   }else if(state==='background'){if(window.__omxMeasure){window.__omxMeasure.setRair();window.__omxMeasure.set(recipe.gas,recipe.concs[seg]);}const t=stamp();cur.gasAt=t.at;cur.gasAtIso=t.iso;state='wait_gas';startCount(recipe.gasSec);}
-  else if(state==='wait_gas'){const t=stamp();cur.purgeAt=t.at;cur.purgeAtIso=t.iso;state='wait_purge';startCount(recipe.purgeSec);}
+  else if(state==='wait_gas'){if(window.__omxMeasure)window.__omxMeasure.set(recipe.gas,0);const t=stamp();cur.purgeAt=t.at;cur.purgeAtIso=t.iso;state='wait_purge';startCount(recipe.purgeSec);}
   else if(state==='wait_purge'){if(window.__omxMeasure)window.__omxMeasure.set(recipe.gas,0);cur.endAt=stamp().at;cur.endAtIso=stamp().iso;cur.status='完成';seg++;
     if(seg>=recipe.concs.length){state='done';clearInterval(timer);}
     else{beginSeg();state='background';startCount(recipe.bg);}}
@@ -59,7 +59,7 @@ $('mmPlus').onclick=()=>{if(state==='setup'||state==='done')return;remain+=30;de
 $('mmRedo').onclick=()=>{if(state==='setup'||state==='done')return;
   if(cur)cur.status='作廢（重打）';beginSeg();const t=stamp();cur.gasAt=t.at;cur.gasAtIso=t.iso;state='wait_gas';startCount(recipe.gasSec);render();};
 $('mmSkip').onclick=()=>{if(state==='setup'||state==='done')return;
-  if(cur)cur.status='跳過';seg++;
+  if(cur)cur.status='跳過';if(window.__omxMeasure)window.__omxMeasure.set(recipe.gas,0);seg++;
   if(seg>=recipe.concs.length){state='done';clearInterval(timer);}
   else{beginSeg();state='background';startCount(recipe.bg);}render();};
 $('mmEnd').onclick=()=>{if(state==='setup')return;
