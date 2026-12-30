@@ -9,7 +9,7 @@
  */
 "use strict";
 
-const APP_VERSION = "2026-11-26-report"; // 回報 payload 帶的版本，改版時更新
+const APP_VERSION = "2026-12-30-multi"; // 回報 payload 帶的版本，改版時更新
 
 const $ = (id) => document.getElementById(id);
 
@@ -69,6 +69,8 @@ const S = {
   suppressUI: false, // 補點期間暫停即時重畫（三角波模擬用），平時 false
   dirHandle: null, segMs: 0, segStart: 0, segBusy: false, segFileHandle: null,
   segLabelRow: null, segLabelDirty: false, // 分段檔首列標籤列：已寫入的文字；改過未更新時 segLabelDirty
+  mergedSegFileHandle: null, mergedSegLabelRow: null, segBaseStamp: null, // 多裝置：合併分段檔（共用）
+  startTimeShared: true,
   events: [],
   k: {
     vSet: 1.0, comp: 0.1, outputOn: false, paused: false, ready: false,
@@ -95,6 +97,586 @@ const S = {
 const MAXP = 7200;
 function pushBuf(arr, v) { arr.push(v); if (arr.length > MAXP) arr.shift(); }
 
+/* ---------------- 多裝置分頁（預覽） ----------------
+ * 架構：現行狀態仍全在全域 S；每台板在 devices[] 存自己的 S 子集快照。
+ * loadedDevice 是目前載入 S 的板（平時＝activeDevice；背景板收到資料時
+ * 以 withDevice 同步 swap in 處理 handleLine/recordSample 再 swap 回）。
+ * swap 是同步臨界區：handleLine 內不得 await；其非同步回呼（SELECT MOD
+ * 送回 RL/校正、重連驗證、自動校正）一律捕捉目標 device 物件，
+ * 經 cmdRouter 只送該板 writer，不串板。
+ * 共用狀態不交換：timer*、measureGas/Conc、recording、theme、legendMode、
+ * rules、instrument、interval、startTime（共用紀錄時鐘，合併 CSV 對齊軸）、
+ * dirHandle/segMs/segStart/segBusy、k/a（SCPI 單台）。 */
+const DEV_FIELDS = [
+  "port", "reader", "writer", "keepReading", "readGen", "failedPort",
+  "connected", "reconnecting", "reconnectTimer", "reconnectBusy",
+  "awaitingReconnectVerify", "reconnectVerifyTimer", "noDataTimer",
+  "channels", "hasData", "pendingChannels", "lastDetectLog", "lastRecordSec",
+  "accum", "tempAcc", "humdAcc", "timeBuf", "dataBuf", "sensBuf", "sensBufInv",
+  "tempBuf", "humdBuf", "r0", "hasR0", "rawHist", "mode", "sensRatio",
+  "csvRows", "recResRows", "recSensRows", "recSensRowsInv",
+  "prevDownloadRows", "downloadWarned", "segFileHandle", "segLabelRow",
+  "segLabelDirty", "adc", "rl", "rlSent", "calDone", "lineBuf", "seq",
+  "droppedLines", "lastDropWarn", "sensorTags", "chPage", "chView",
+];
+let devices = [];           // 目前分頁（依 id 排序顯示）
+let archivedDevices = [];   // 紀錄中移除的板：已記數據保留到存檔為止
+let activeDevice = null;    // 目前分頁
+let loadedDevice = null;    // 目前載入 S 的板
+let idAlloc = new OMXMulti.IdAllocator(2);
+const claimedPorts = new Set(); // 已被某板開啟/開啟中的 port，防兩板搶同一 port
+let mergedSeg = new OMXMulti.MergedRecorder(); // 分段合併緩衝（版面跨段保留）
+let mergedRec = null;       // 紀錄合併緩衝（開始記錄時建立，存檔後清除）
+let autoCalDevice = null;   // 自動校正釘住的板（切分頁不中斷、不串板）
+
+function freshChartState(hidden) {
+  return {
+    series: new Map(), hidden: new Set(hidden || []), autoHidden: new Set(),
+    forcedOn: new Set(), pageSet: null, yZoom: null, tEnd: null,
+    windowSec: 600, _last: null, _auto: null, _endLabels: [],
+  };
+}
+function normalizeAdc(adc) {
+  const def = [3.28, 3.27, 3.27, 3.28, 3.32794, 3.32794, 3.32794, 3.32794];
+  if (!Array.isArray(adc)) return def;
+  if (adc.length === 8) return [...adc];
+  if (adc.length === 4) return [...adc, 3.32794, 3.32794, 3.32794, 3.32794];
+  return def;
+}
+function freshDeviceState(cfg) {
+  cfg = cfg || {};
+  return {
+    port: null, reader: null, writer: null, keepReading: false, readGen: 0, failedPort: null,
+    connected: false, reconnecting: false, reconnectTimer: null, reconnectBusy: false,
+    awaitingReconnectVerify: false, reconnectVerifyTimer: null, noDataTimer: null,
+    channels: [], hasData: false, pendingChannels: null, lastDetectLog: "", lastRecordSec: 0,
+    accum: {}, tempAcc: [], humdAcc: [], timeBuf: [], dataBuf: {}, sensBuf: {}, sensBufInv: {},
+    tempBuf: [], humdBuf: [], r0: {}, hasR0: false, rawHist: {},
+    mode: cfg.mode === "SENSITIVITY" ? "SENSITIVITY" : "RESISTANCE",
+    sensRatio: cfg.rairMode === "R0_R" ? "R0/R" : "R/R0",
+    csvRows: [], recResRows: [], recSensRows: [], recSensRowsInv: [],
+    prevDownloadRows: [], downloadWarned: false,
+    segFileHandle: null, segLabelRow: null, segLabelDirty: false,
+    adc: normalizeAdc(cfg.adc), rl: Number.isFinite(cfg.rl) && cfg.rl > 0 ? Math.round(cfg.rl) : 47000,
+    rlSent: null, calDone: [], lineBuf: "", seq: {}, droppedLines: 0, lastDropWarn: 0,
+    sensorTags: cfg.labels && typeof cfg.labels === "object" ? { ...cfg.labels } : {},
+    chPage: 0, chView: "page",
+    _chart: freshChartState(cfg.hiddenChannels),
+  };
+}
+function makeDevice(cfg) {
+  return {
+    id: cfg.id, name: cfg.name || `板${cfg.id}`,
+    state: freshDeviceState(cfg),
+    rairStale: false, gap: true, sim: false, simLog: [], connecting: false,
+  };
+}
+/* 該板目前的活狀態物件：載入中＝S，否則＝自己的快照。非同步程式
+ * 每次 await 後都要重呼叫 D(dev)，不可快取物件參照跨越 swap。 */
+function D(dev) { return !dev ? S : (dev === loadedDevice ? S : dev.state); }
+function deviceById(id) { return devices.find((d) => d.id === id) || null; }
+function sortedDevices() { return [...devices].sort((a, b) => a.id - b.id); }
+function allDevicesForExport() {
+  const seen = new Set(); const out = [];
+  for (const d of [...devices, ...archivedDevices]) {
+    if (!seen.has(d)) { seen.add(d); out.push(d); }
+  }
+  return out;
+}
+function anyConnected() { return devices.some((d) => D(d).connected); }
+function anyHasData() { return devices.some((d) => D(d).hasData); }
+function logDev(dev, msg) { log(dev && devices.length > 1 ? `[${dev.name}] ${msg}` : msg); }
+
+const cmdRouter = new OMXMulti.CommandRouter({
+  getActiveDevice: () => activeDevice,
+  getWriter: (dev) => { const st = D(dev); return st ? st.writer : null; },
+});
+
+function chartStateFromMain() {
+  if (typeof mainChart === "undefined" || !mainChart) return freshChartState();
+  return {
+    series: mainChart.series, hidden: mainChart.hidden, autoHidden: mainChart.autoHidden,
+    forcedOn: mainChart.forcedOn, pageSet: mainChart.pageSet, yZoom: mainChart.yZoom,
+    tEnd: mainChart.tEnd, windowSec: mainChart.windowSec,
+    _last: mainChart._last, _auto: mainChart._auto, _endLabels: mainChart._endLabels || [],
+  };
+}
+function applyChartState(cs) {
+  if (!cs || typeof mainChart === "undefined" || !mainChart) return;
+  mainChart.series = cs.series; mainChart.hidden = cs.hidden;
+  mainChart.autoHidden = cs.autoHidden; mainChart.forcedOn = cs.forcedOn;
+  mainChart.pageSet = cs.pageSet; mainChart.yZoom = cs.yZoom;
+  mainChart.tEnd = cs.tEnd; mainChart.windowSec = cs.windowSec;
+  mainChart._last = cs._last; mainChart._auto = cs._auto;
+  mainChart._endLabels = cs._endLabels || [];
+}
+function snapshotLoaded() {
+  if (!loadedDevice) return;
+  for (const f of DEV_FIELDS) loadedDevice.state[f] = S[f];
+  loadedDevice.state._chart = chartStateFromMain();
+}
+function restoreDevice(dev) {
+  for (const f of DEV_FIELDS) S[f] = dev.state[f];
+  applyChartState(dev.state._chart);
+  loadedDevice = dev;
+}
+/* 同步臨界區：fn 內不得 await。背景板處理資料時 suppressUI，
+ * 只收數據不重繪目前分頁圖表。 */
+function withDevice(dev, fn) {
+  if (!dev || dev === loadedDevice) return fn();
+  const prev = loadedDevice;
+  snapshotLoaded();
+  restoreDevice(dev);
+  const prevSuppress = S.suppressUI;
+  S.suppressUI = true;
+  try { return fn(); }
+  finally {
+    snapshotLoaded();
+    restoreDevice(prev);
+    S.suppressUI = prevSuppress;
+  }
+}
+function switchDevice(dev) {
+  if (!dev || dev === activeDevice) { if (dev) renderTabs(); return true; }
+  if (S.instrument !== "esp32" && dev !== devices[0]) {
+    log("Keithley／Agilent 為單台模式，多裝置分頁僅供 ESP32。");
+    return false;
+  }
+  snapshotLoaded();
+  restoreDevice(dev);
+  activeDevice = dev;
+  syncDeviceUI();
+  renderTabs();
+  return true;
+}
+function syncDeviceUI() {
+  if (!activeDevice) return;
+  renderSensorBox();
+  $("rlInput").value = S.rl;
+  const isSens = S.mode === "SENSITIVITY";
+  $("btnMode").textContent = isSens ? "靈敏度模式" : "電阻模式";
+  $("btnMode").classList.toggle("on", isSens);
+  $("btnSensRatio").style.visibility = isSens ? "visible" : "hidden";
+  $("btnSensRatio").textContent = S.sensRatio;
+  if (S.instrument === "esp32") {
+    $("chartTitle").textContent = isSens ? `即時監控圖 — 靈敏度 (${S.sensRatio})` : "即時監控圖 — 電阻 (kΩ)";
+  }
+  updateCalIndicators();
+  updateConnUI();
+  if (S.channels.length) {
+    refreshAutoCalChannels();
+    renderChannelGrid();
+    if (S.timeBuf.length) {
+      const avg = {}, sens = {};
+      for (const ch of S.channels) {
+        const b = S.dataBuf[ch] || [];
+        avg[ch] = b.length ? b[b.length - 1] : NaN;
+        const sb = (S.sensRatio === "R/R0" ? S.sensBuf[ch] : S.sensBufInv[ch]) || [];
+        sens[ch] = sb.length ? sb[sb.length - 1] : NaN;
+      }
+      updateLiveUI(avg, sens,
+        S.tempBuf.length ? S.tempBuf[S.tempBuf.length - 1] : 0,
+        S.humdBuf.length ? S.humdBuf[S.humdBuf.length - 1] : 0,
+        S.timeBuf[S.timeBuf.length - 1]);
+      if (!S.connected) markChannelGridDisconnected();
+    } else if (typeof mainChart !== "undefined" && mainChart) mainChart.redraw();
+  } else {
+    $("chGrid").innerHTML = "";
+    $("chPageLabel").textContent = "";
+    $("modTemp").textContent = "--";
+    $("modHumd").textContent = "--";
+    for (const k of ["SA", "HA", "SB", "HB"]) { const el = $(`volt${k}`); if (el) el.textContent = "—"; }
+    $("chartInfo").textContent = "等待資料…";
+    if (typeof mainChart !== "undefined" && mainChart) mainChart.redraw();
+    renderChartLegend();
+  }
+  updateWorkflowUI();
+}
+function markChannelGridDisconnected() {
+  document.querySelectorAll("#chGrid .ch-card .ch-val").forEach((el) => { el.textContent = "—"; });
+}
+
+/* ---- 裝置設定持久化（規格 §11） ---- */
+function cfgFromDevice(dev) {
+  const st = D(dev);
+  const hidden = dev === loadedDevice && typeof mainChart !== "undefined" && mainChart
+    ? [...mainChart.hidden] : [...(dev.state._chart ? dev.state._chart.hidden : [])];
+  return {
+    id: dev.id, name: dev.name, labels: { ...st.sensorTags }, rl: st.rl,
+    rairMode: st.sensRatio === "R0/R" ? "R0_R" : "R_R0",
+    hiddenChannels: hidden, adc: [...st.adc], mode: st.mode,
+  };
+}
+function saveDevicesConfig() {
+  if (!devices.length) return;
+  try {
+    localStorage.setItem("omx.devices", JSON.stringify(sortedDevices().map(cfgFromDevice)));
+    localStorage.setItem("omx.nextDeviceId", JSON.stringify(idAlloc.peek()));
+  } catch {}
+}
+function initDevices() {
+  let stored = null, storedNext = null;
+  try { stored = JSON.parse(localStorage.getItem("omx.devices") || "null"); } catch {}
+  try { storedNext = JSON.parse(localStorage.getItem("omx.nextDeviceId") || "null"); } catch {}
+  const { devices: cfgs, nextId } = OMXMulti.migrateDevicesConfig(stored, storedNext, store.load());
+  idAlloc = new OMXMulti.IdAllocator(nextId);
+  devices = cfgs.map(makeDevice);
+  activeDevice = devices[0];
+  loadedDevice = devices[0];
+  // 板1 設定套入 S（舊單台設定已由 loadSettings 套入，遷移結果一致；
+  // 已有 omx.devices 時以其為準）
+  const st = devices[0].state;
+  S.sensorTags = st.sensorTags; S.rl = st.rl; S.adc = st.adc;
+  S.mode = st.mode; S.sensRatio = st.sensRatio;
+  if (typeof mainChart !== "undefined" && mainChart) {
+    mainChart.hidden = new Set(st._chart.hidden);
+    mainChart.gapSec = S.interval * 3 + 2;
+  }
+  if (!S.startTime) S.startTime = performance.now();
+  snapshotLoaded();
+  renderTabs();
+  saveDevicesConfig(); // 遷移結果落盤
+}
+
+/* ---- 裝置列分頁 ---- */
+let tabPressTimers = new Set(); // 長按計時器：重建 DOM 前全清，免舊按鈕計時器對已移除板跳選單
+function renderTabs() {
+  for (const t of tabPressTimers) clearTimeout(t);
+  tabPressTimers.clear();
+  const bar = $("deviceTabs");
+  if (!bar) return;
+  bar.innerHTML = "";
+  for (const dev of sortedDevices()) {
+    const st = D(dev);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "device-tab" + (dev === activeDevice ? " on" : "");
+    btn.dataset.deviceId = String(dev.id);
+    const dotCls = st.connected ? "ok" : (st.reconnecting || dev.connecting ? "warn" : "");
+    const chN = st.channels.length || 16;
+    btn.innerHTML = `<span class="device-dot ${dotCls}"></span>` +
+      `<span class="device-name"></span><span class="device-meta">${chN}ch</span>` +
+      (dev.rairStale ? `<span class="device-rair">Rair!</span>` : "");
+    btn.querySelector(".device-name").textContent = dev.name;
+    btn.title = dev.name;
+    btn.onclick = () => switchDevice(dev);
+    btn.ondblclick = (e) => { e.preventDefault(); renameDevice(dev); };
+    btn.oncontextmenu = (e) => { e.preventDefault(); showDeviceMenu(dev, e.clientX, e.clientY); };
+    let pressTimer = null;
+    const clearPress = () => {
+      if (pressTimer) { clearTimeout(pressTimer); tabPressTimers.delete(pressTimer); pressTimer = null; }
+    };
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse") return;
+      clearPress();
+      pressTimer = setTimeout(() => {
+        tabPressTimers.delete(pressTimer); pressTimer = null;
+        showDeviceMenu(dev, e.clientX, e.clientY);
+      }, 600);
+      tabPressTimers.add(pressTimer);
+    });
+    for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
+      btn.addEventListener(ev, clearPress);
+    }
+    bar.appendChild(btn);
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "device-tab device-add";
+  add.textContent = "＋";
+  add.title = "新增裝置";
+  add.onclick = () => addDeviceFlow();
+  bar.appendChild(add);
+}
+function renameDevice(dev) {
+  const name = prompt("板名", dev.name);
+  if (name === null) return;
+  const trimmed = name.trim();
+  if (!trimmed) return;
+  dev.name = trimmed;
+  saveDevicesConfig();
+  renderTabs();
+}
+function closeDeviceMenu() {
+  const m = $("deviceMenu");
+  if (m) { m.hidden = true; m.innerHTML = ""; }
+}
+function showDeviceMenu(dev, x, y) {
+  const m = $("deviceMenu");
+  if (!m) return;
+  m.innerHTML = "";
+  const item = (label, fn) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = label;
+    b.onclick = () => { closeDeviceMenu(); fn(); };
+    m.appendChild(b);
+  };
+  item("改名", () => renameDevice(dev));
+  item("斷開連線", () => disconnectSerial(dev));
+  for (const other of sortedDevices()) {
+    if (other !== dev) item(`與${other.name}對調板號`, () => swapDeviceIds(dev, other));
+  }
+  item("移除此板", () => removeDevice(dev));
+  m.hidden = false;
+  m.style.left = `${Math.min(x, window.innerWidth - 180)}px`;
+  m.style.top = `${Math.min(y, window.innerHeight - 220)}px`;
+}
+/* 對調板號：只交換 id／板名／設定（標籤、RL、ADC、R/R0），連線與
+ * 已收數據留在原物理板；之後把新設定送回該板。紀錄中或已有合併列
+ * 時禁止，避免合併 CSV 前綴中途換義。 */
+async function swapDeviceIds(a, b) {
+  if (S.recording || S.mergedSegFileHandle ||
+      allDevicesForExport().some((d) => D(d).segFileHandle || D(d).prevDownloadRows.length)) {
+    log("紀錄中或已有分段檔輸出，無法對調板號；請先結束紀錄並存檔後重開場次。");
+    return;
+  }
+  /* mergedSeg／mergedRec 兩邊都換成功才換 devices 的 id；任一邊回
+   * false（兩板都在版面內但欄數不同）就回滾另一邊、整體放棄，
+   * 不留合併檔與分頁 id 不一致。只有一板有資料時 core 會改名該區塊。 */
+  const segOk = mergedSeg.swapDeviceIds(a.id, b.id);
+  const recOk = mergedRec ? mergedRec.swapDeviceIds(a.id, b.id) : true;
+  if (!segOk || !recOk) {
+    if (segOk) mergedSeg.swapDeviceIds(a.id, b.id); // 對調是自逆操作，回滾
+    if (recOk && mergedRec) mergedRec.swapDeviceIds(a.id, b.id);
+    log("兩板通道數不同，無法對調板號。");
+    return;
+  }
+  snapshotLoaded();
+  const cfgA = cfgFromDevice(a), cfgB = cfgFromDevice(b);
+  const applyCfg = (dev, cfg) => {
+    dev.id = cfg.id; dev.name = cfg.name;
+    const st = dev.state;
+    st.sensorTags = { ...cfg.labels }; st.rl = cfg.rl; st.adc = normalizeAdc(cfg.adc);
+    st.sensRatio = cfg.rairMode === "R0_R" ? "R0/R" : "R/R0"; st.mode = cfg.mode;
+    st.rlSent = null;
+    if (st._chart) st._chart.hidden = new Set(cfg.hiddenChannels || []);
+  };
+  applyCfg(a, cfgB); applyCfg(b, cfgA);
+  if (loadedDevice === a || loadedDevice === b) restoreDevice(loadedDevice);
+  mergedSeg.updateLabels(a.id, sensorTags(a));
+  mergedSeg.updateLabels(b.id, sensorTags(b));
+  if (mergedRec) {
+    mergedRec.updateLabels(a.id, sensorTags(a));
+    mergedRec.updateLabels(b.id, sensorTags(b));
+  }
+  saveDevicesConfig();
+  syncDeviceUI(); renderTabs();
+  for (const dev of [a, b]) {
+    if (!D(dev).connected) continue;
+    try { await sendRl(D(dev).rl, dev); D(dev).rlSent = D(dev).rl; } catch {}
+    if (D(dev).calDone.length) { try { await sendAdcValues(D(dev).adc, dev); } catch {} }
+  }
+  log(`${a.name} 與 ${b.name} 已對調板號與設定。`);
+}
+async function removeDevice(dev) {
+  if (!devices.includes(dev)) return;
+  if (S.recording && !confirm(`紀錄中移除${dev.name}？已記數據保留在合併檔，後續欄位留空。`)) return;
+  /* 移除 loaded 板前先 snapshot：活狀態只在 S 裡，不存就跟著
+   * restore 下一板被覆蓋，archived 的 dev.state 會是舊的。 */
+  if (loadedDevice === dev) snapshotLoaded();
+  await disconnectSerial(dev);
+  markGap(dev, true);
+  /* await 期間使用者可能切走又切回、或 disconnect 改了狀態：
+   * 仍 loaded 就再 snapshot 一次拿最終狀態；已切走則 switchDevice
+   * 已 snapshot，D(dev) 即 dev.state。 */
+  if (loadedDevice === dev) snapshotLoaded();
+  const st = D(dev);
+  /* 只在有錄製數據（或錄製中）時保留整份裝置到存檔；純監看的
+   * csvRows 不長期保留，避免 archivedDevices 堆積整份裝置狀態。 */
+  if (st.recResRows.length || st.prevDownloadRows.length || (S.recording && st.hasData)) {
+    archivedDevices.push(dev); // 存檔時仍輸出該板原始 CSV
+  }
+  devices = devices.filter((d) => d !== dev);
+  if (!devices.length) {
+    const nd = makeDevice({ id: idAlloc.allocate(), name: undefined });
+    nd.name = `板${nd.id}`;
+    devices = [nd];
+  }
+  /* await 後重讀目前 active/loaded，不用 await 前的 wasActive：
+   * 使用者已切到別板就留在那板，不強拉回第一台、也不覆蓋它
+   * 未 snapshot 的活狀態。只有 active/loaded 被移除才需要 restore。 */
+  if (!devices.includes(activeDevice) || !devices.includes(loadedDevice)) {
+    if (loadedDevice && devices.includes(loadedDevice)) snapshotLoaded();
+    activeDevice = devices.includes(activeDevice) ? activeDevice : sortedDevices()[0];
+    restoreDevice(activeDevice);
+    syncDeviceUI();
+  }
+  saveDevicesConfig();
+  renderTabs();
+  log(`${dev.name} 已移除（編號不重用）。`);
+}
+let addDeviceBusy = false; // 防重入：連點＋不得開兩個流程搶同一 provisional id
+async function addDeviceFlow() {
+  if (addDeviceBusy) return;
+  if (S.instrument !== "esp32") { log("多裝置分頁僅供 ESP32 模式。"); return; }
+  if (!("serial" in navigator)) { log("此瀏覽器不支援 Web Serial，請改用 Chrome / Edge。"); return; }
+  addDeviceBusy = true;
+  const prev = activeDevice;
+  const provisionalId = idAlloc.peek();
+  const dev = makeDevice({ id: provisionalId, name: `板${provisionalId}` });
+  let port = null, portClaimed = false; // portClaimed＝claim 是本流程加的，失敗才可釋放/關埠
+  try {
+    devices.push(dev);
+    switchDevice(dev);
+    dev.connecting = true; renderTabs();
+    port = await navigator.serial.requestPort();
+    if (claimedPorts.has(port) || devices.some((d) => d !== dev && D(d).port === port)) {
+      throw new Error("此 COM 已被其他分頁使用");
+    }
+    const baudRate = parseInt($("baudSel").value, 10);
+    claimedPorts.add(port); portClaimed = true;
+    try { await port.open({ baudRate }); }
+    catch (e) { claimedPorts.delete(port); portClaimed = false; throw e; }
+    if (!devices.includes(dev)) { // 選埠期間被移除：放埠走人，不復活該板
+      claimedPorts.delete(port); portClaimed = false;
+      try { await port.close(); } catch {}
+      dev.connecting = false; renderTabs();
+      log("新增裝置已取消（分頁已移除）。");
+      return;
+    }
+    /* provisional id 可能在 await 期間被 addSimDevice／移除後新建板
+     * allocate 走：撞號就改領新號（此板尚無數據、未進合併版面，改號安全），
+     * 沒撞號才消耗 provisional 號。開埠成功才耗號；取消授權不耗號。 */
+    if (devices.some((d) => d !== dev && d.id === dev.id)) {
+      const oldId = dev.id;
+      dev.id = idAlloc.allocate();
+      if (dev.name === `板${oldId}`) dev.name = `板${dev.id}`;
+    } else {
+      idAlloc.allocate();
+    }
+    saveDevicesConfig();
+    await esp32Setup(dev, port, baudRate);
+    dev.connecting = false;
+    if (!devices.includes(dev)) { // setup 期間被移除：斷開收尾，不留孤兒連線
+      await disconnectSerial(dev);
+      renderTabs();
+      return;
+    }
+    renderTabs();
+  } catch (e) {
+    dev.connecting = false;
+    /* esp32Setup 等步驟失敗：釋放 claim 並關埠，不鎖死該 COM。
+     * 只清本流程 claim 的埠（「已被其他分頁使用」的埠不碰）。 */
+    if (portClaimed && port) {
+      claimedPorts.delete(port); portClaimed = false;
+      const st = D(dev);
+      st.keepReading = false; st.readGen++; // 先作廢可能已啟動的 readLoop
+      try { if (st.reader) await st.reader.cancel(); } catch {}
+      try { if (st.writer) st.writer.releaseLock(); } catch {}
+      try { await port.close(); } catch {}
+      st.reader = null; st.writer = null;
+      if (st.port === port) st.port = null;
+      st.connected = false;
+    }
+    devices = devices.filter((d) => d !== dev);
+    if (!devices.length) { // prev 也在期間被移除：補一台空板，不留孤兒 active/loaded
+      const nd = makeDevice({ id: idAlloc.allocate(), name: undefined });
+      nd.name = `板${nd.id}`;
+      devices = [nd];
+    }
+    /* 只有 active/loaded 指向已移除的板才 restore：先 snapshotLoaded
+     * 保存目前載入板的活狀態再 restore，目標 prev 還在就回 prev，
+     * prev 已被移除改回現存第一台。使用者已切到別板則不打擾。 */
+    if (!devices.includes(activeDevice) || !devices.includes(loadedDevice)) {
+      snapshotLoaded();
+      const target = (prev && devices.includes(prev)) ? prev : sortedDevices()[0];
+      activeDevice = target;
+      restoreDevice(target);
+      syncDeviceUI();
+    }
+    renderTabs();
+    if (e.name !== "NotFoundError") log(`新增裝置失敗：${e.message}`);
+  } finally {
+    addDeviceBusy = false;
+  }
+}
+
+/* ---- gap／合併 CSV 餵入 ---- */
+function markGap(dev, gap) {
+  dev.gap = !!gap;
+  mergedSeg.setGap(dev.id, gap);
+  if (mergedRec) mergedRec.setGap(dev.id, gap);
+}
+function ensureMergedDevice(dev) {
+  const st = D(dev);
+  if (!st.hasData || !st.channels.length) return;
+  const meta = { id: dev.id, channels: st.channels, labels: sensorTags(dev) };
+  mergedSeg.addDevice(meta);
+  if (mergedRec) mergedRec.addDevice(meta);
+}
+function mergedPush(dev, row, timerOrConc, dateTime) {
+  ensureMergedDevice(dev);
+  const st = D(dev);
+  const values = {};
+  st.channels.forEach((ch, i) => { values[ch] = row[1 + i]; });
+  const sample = {
+    values,
+    temp: row[1 + st.channels.length],
+    humd: row[2 + st.channels.length],
+  };
+  mergedSeg.measureGas = S.measureGas;
+  mergedSeg.push(dev.id, row[0], sample, timerOrConc, dateTime);
+  if (S.recording && mergedRec) {
+    mergedRec.measureGas = S.measureGas;
+    mergedRec.push(dev.id, row[0], sample, timerOrConc, dateTime);
+  }
+  dev.gap = false;
+}
+function startMergedRec() {
+  mergedRec = new OMXMulti.MergedRecorder({ measureGas: S.measureGas });
+  for (const dev of devices) {
+    const st = D(dev);
+    if (!st.hasData || !st.channels.length) continue;
+    mergedRec.addDevice({ id: dev.id, channels: st.channels, labels: sensorTags(dev) });
+    if (st.connected && !dev.gap) { // gap 中不 seed：不跨 gap forward-fill 舊值
+      const lastRow = st.csvRows.length ? st.csvRows[st.csvRows.length - 1] : null;
+      if (lastRow) {
+        const values = {};
+        st.channels.forEach((ch, i) => { values[ch] = lastRow[1 + i]; });
+        mergedRec.seed(dev.id, {
+          values,
+          temp: lastRow[1 + st.channels.length],
+          humd: lastRow[2 + st.channels.length],
+        });
+      }
+    }
+  }
+}
+function setRairLoaded() {
+  if (!S.hasData || !S.timeBuf.length) return false;
+  for (const ch of S.channels) {
+    const b = S.dataBuf[ch];
+    if (b && b.length) S.r0[ch] = b[b.length - 1];
+  }
+  S.hasR0 = true;
+  return true;
+}
+/* 量測模式背景結束：逐板各自設置 Rair；斷線板跳過並標 Rair!（規格 §8）。 */
+function setRairAll() {
+  for (const dev of devices) {
+    const st = D(dev);
+    if (st.connected && st.hasData && st.timeBuf.length) {
+      withDevice(dev, () => setRairLoaded());
+      dev.rairStale = false;
+      logDev(dev, "Rair 已自動設置（背景結束）。");
+    } else {
+      dev.rairStale = true;
+      logDev(dev, "未連線或尚無資料，跳過 Rair 自動設置（分頁標 Rair!）。");
+    }
+  }
+  renderTabs();
+}
+function captureR0All() {
+  for (const dev of devices) {
+    const st = D(dev);
+    if (st.connected && st.hasData) {
+      withDevice(dev, () => captureR0FromHistory());
+      dev.rairStale = false;
+    } else dev.rairStale = true;
+  }
+  renderTabs();
+}
+
 // M4：連接後無有效資料行的看門狗逾時（毫秒）；模擬面板可引用此常數。
 const NO_DATA_TIMEOUT_MS = 10000;
 
@@ -120,6 +702,7 @@ async function requestWakeLock() {
   catch { /* 拿不到鎖屬正常（如分頁剛被隱藏），不斷線 */ }
 }
 function releaseWakeLock() {
+  if (typeof devices !== "undefined" && devices.length && anyConnected()) return; // 還有板連著就不放
   if (!S.wakeLock) return;
   const wl = S.wakeLock; S.wakeLock = null;
   try {
@@ -129,8 +712,9 @@ function releaseWakeLock() {
 }
 
 // M4：清除無資料看門狗（連線結束、重設場次、收到第一筆有效資料時呼叫）
-function clearNoDataTimer() {
-  if (S.noDataTimer) { clearTimeout(S.noDataTimer); S.noDataTimer = null; }
+function clearNoDataTimer(dev) {
+  const st = dev ? D(dev) : S;
+  if (st.noDataTimer) { clearTimeout(st.noDataTimer); st.noDataTimer = null; }
 }
 
 /* ---------------- 圖表 ---------------- */
@@ -143,46 +727,78 @@ function initCharts() {
 // 取得已開啟的 port：重用上次的 → 已配對的 → 選擇器
 // M5：已授權的埠先依 USB VID/PID 篩出 ESP32 常見轉接器（CP210x / CH340 / FTDI）
 // 依序嘗試；沒有任何埠符合時退回舊行為（依序試已授權的埠）。
-async function acquirePort(baudRate) {
-  if (S.port) {
-    try { await S.port.open({ baudRate }); return S.port; }
-    catch { S.port = null; } // 裝置可能已拔除
+async function acquirePort(dev, baudRate) {
+  const st = D(dev);
+  if (st.port) {
+    try { claimedPorts.add(st.port); await st.port.open({ baudRate }); return st.port; }
+    catch { claimedPorts.delete(st.port); st.port = null; } // 裝置可能已拔除
   }
   const ports = await navigator.serial.getPorts();
-  const espPorts = ports.filter(isEsp32SerialPort);
-  const candidates = espPorts.length ? espPorts : ports;
+  // 不搶其他分頁已開啟/開啟中的 port
+  const free = ports.filter((port) => !claimedPorts.has(port) &&
+    !devices.some((d) => d !== dev && D(d).port === port));
+  const espPorts = free.filter(isEsp32SerialPort);
+  const candidates = espPorts.length ? espPorts : free;
   for (const port of candidates) {
-    try { await port.open({ baudRate }); S.port = port; return port; }
-    catch { /* 這個埠開不了就試下一個 */ }
+    claimedPorts.add(port); // await 前先佔，避免另一板同時搶同一 port
+    try { await port.open({ baudRate }); st.port = port; return port; }
+    catch { claimedPorts.delete(port); /* 這個埠開不了就試下一個 */ }
   }
   const port = await navigator.serial.requestPort(); // 使用者取消會丟 NotFoundError
-  await port.open({ baudRate });
-  S.port = port;
+  if (claimedPorts.has(port) || devices.some((d) => d !== dev && D(d).port === port)) {
+    throw new Error("此 COM 已被其他分頁使用");
+  }
+  claimedPorts.add(port);
+  try { await port.open({ baudRate }); }
+  catch (e) { claimedPorts.delete(port); throw e; }
+  st.port = port;
   return port;
 }
 
-async function esp32Setup(port, baudRate) {
-  S.port = port;
-  S.writer = port.writable.getWriter();
-  await resetSession();
-  S.connected = true;
-  S.keepReading = true;
-  updateConnUI();
-  log(`已連接 COM（${baudRate} baud），等待硬體資料以進行通道自適應偵測…`);
-  // M4：無資料看門狗——10 秒內沒收到有效資料行就提示檢查鮑率／COM 埠／供電，不自動斷線
-  clearNoDataTimer();
-  S.noDataTimer = setTimeout(() => {
-    S.noDataTimer = null;
-    if (S.connected && !S.hasData) {
-      log("仍未收到硬體資料：請檢查鮑率是否為 115200、是否選到正確的 COM 埠，以及 ESP32 是否已上電並持續傳送資料。");
-    }
-  }, NO_DATA_TIMEOUT_MS);
-  requestWakeLock(); // M2：連線期間請求螢幕 Wake Lock
-  readLoop();
+async function esp32Setup(dev, port, baudRate) {
+  try {
+    const st = D(dev);
+    st.port = port;
+    st.writer = port.writable.getWriter();
+    await resetSession(dev);
+    const st2 = D(dev);
+    st2.port = port;
+    st2.writer = st2.writer || port.writable.getWriter();
+    st2.connected = true;
+    st2.keepReading = true;
+    markGap(dev, true); // 第一筆資料到達前合併檔留空
+    updateConnUI(); renderTabs();
+    logDev(dev, `已連接 COM（${baudRate} baud），等待硬體資料以進行通道自適應偵測…`);
+    // M4：無資料看門狗——10 秒內沒收到有效資料行就提示檢查鮑率／COM 埠／供電，不自動斷線
+    clearNoDataTimer(dev);
+    st2.noDataTimer = setTimeout(() => {
+      D(dev).noDataTimer = null;
+      if (D(dev).connected && !D(dev).hasData) {
+        logDev(dev, "仍未收到硬體資料：請檢查鮑率是否為 115200、是否選到正確的 COM 埠，以及 ESP32 是否已上電並持續傳送資料。");
+      }
+    }, NO_DATA_TIMEOUT_MS);
+    requestWakeLock(); // M2：連線期間請求螢幕 Wake Lock
+    readLoop(dev);
+  } catch (e) {
+    /* setup 失敗不鎖死 COM：釋放 claim、解 writer 鎖、關埠後再丟出，
+     * 呼叫端（addDeviceFlow／connectSerial）可重試或改選其他埠。 */
+    claimedPorts.delete(port);
+    const cur = D(dev);
+    cur.keepReading = false; cur.readGen++;
+    try { if (cur.reader) await cur.reader.cancel(); } catch {}
+    try { if (cur.writer) cur.writer.releaseLock(); } catch {}
+    try { await port.close(); } catch {}
+    cur.reader = null; cur.writer = null;
+    if (cur.port === port) cur.port = null;
+    cur.connected = false;
+    clearNoDataTimer(dev);
+    throw e;
+  }
 }
 
 async function connectSerial() {
-  stopAutoReconnect(); // 手動連接走新場次流程，不跟自動重連搶埠
+  const dev = activeDevice;
+  stopAutoReconnect(dev); // 手動連接走新場次流程，不跟自動重連搶埠
   if (S.instrument !== "esp32" && $("connModeSel").value === "gpib") {
     S.kLink = "gpib";
     try { await connectGpib(); }
@@ -196,10 +812,10 @@ async function connectSerial() {
   }
   const baudRate = parseInt($("baudSel").value, 10);
   try {
-    const port = await acquirePort(baudRate);
+    const port = await acquirePort(dev, baudRate);
     if (S.instrument === "keithley") await keithleySetup(port, baudRate);
     else if (S.instrument === "agilent") await agilentSetup(port, baudRate);
-    else await esp32Setup(port, baudRate);
+    else await esp32Setup(dev, port, baudRate);
   } catch (e) {
     if (e.name !== "NotFoundError") log(`連線失敗：${e.message}`);
   }
@@ -213,138 +829,159 @@ async function connectSerial() {
  * ESP32 斷電重啟後校正值會回到韌體預設，所以接回來後把本場次已校好的
  * S.adc 送回裝置。手動按「斷開並換裝置」、切換儀器、手動按連接，都會
  * 停掉自動重連（手動連接走原本的新場次流程）。 */
-function stopAutoReconnect() {
-  S.reconnecting = false;
-  if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
-  if (S.reconnectVerifyTimer) { clearTimeout(S.reconnectVerifyTimer); S.reconnectVerifyTimer = null; }
-  S.awaitingReconnectVerify = false;
+function stopAutoReconnect(dev) {
+  const st = dev ? D(dev) : S;
+  st.reconnecting = false;
+  if (st.reconnectTimer) { clearTimeout(st.reconnectTimer); st.reconnectTimer = null; }
+  if (st.reconnectVerifyTimer) { clearTimeout(st.reconnectVerifyTimer); st.reconnectVerifyTimer = null; }
+  st.awaitingReconnectVerify = false;
+  if (dev) renderTabs();
 }
 // M5：未確認埠收到有效的 ESP32 行（資料行或 SELECT MOD）時才宣告重連成功，
 // 並補送本場次校正值；在此之前不算連線成功、不送 y… ADC 指令。
-async function confirmReconnectVerified() {
-  if (!S.awaitingReconnectVerify) return;
-  S.awaitingReconnectVerify = false;
-  if (S.reconnectVerifyTimer) { clearTimeout(S.reconnectVerifyTimer); S.reconnectVerifyTimer = null; }
-  S.connected = true;
-  stopAutoReconnect();
-  updateConnUI();
-  log("自動重連成功，已驗證 ESP32 資料，恢復數據接收。");
+// dev 捕捉目標板：await 後重讀 D(dev)，校正/RL 只送該板。
+async function confirmReconnectVerified(dev) {
+  dev = dev || loadedDevice;
+  const st = D(dev);
+  if (!st.awaitingReconnectVerify) return;
+  st.awaitingReconnectVerify = false;
+  if (st.reconnectVerifyTimer) { clearTimeout(st.reconnectVerifyTimer); st.reconnectVerifyTimer = null; }
+  st.connected = true;
+  stopAutoReconnect(dev);
+  updateConnUI(); renderTabs();
+  logDev(dev, "自動重連成功，已驗證 ESP32 資料，恢復數據接收。");
   requestWakeLock();
-  if (S.calDone.length) {
-    try { await sendAdcValues(S.adc); log("已將本場次校正值送回裝置。"); }
-    catch (e) { log(`校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
+  if (D(dev).calDone.length) {
+    try { await sendAdcValues(D(dev).adc, dev); logDev(dev, "已將本場次校正值送回裝置。"); }
+    catch (e) { logDev(dev, `校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
   }
-  try { await sleepMs(150); await sendRl(S.rl); S.rlSent = S.rl; }
-  catch (e) { log(`RL 送回失敗：${e.message}`); }
+  try { await sleepMs(150); await sendRl(D(dev).rl, dev); D(dev).rlSent = D(dev).rl; }
+  catch (e) { logDev(dev, `RL 送回失敗：${e.message}`); }
 }
 // M5：驗證逾時——該埠在時限內沒回傳 ESP32 資料，關掉它、換下一個埠重試。
-async function failReconnectVerify() {
-  if (!S.awaitingReconnectVerify) return;
-  S.awaitingReconnectVerify = false;
-  S.reconnectVerifyTimer = null;
-  log("自動重連：該 COM 埠未回傳 ESP32 資料（可能不是 ESP32），關閉並換下一個埠重試…");
-  S.readGen++; // 作廢驗證中的 readLoop
-  S.keepReading = false;
-  try { if (S.reader) await S.reader.cancel(); } catch {}
-  try { if (S.writer) S.writer.releaseLock(); } catch {}
-  try { if (S.port) await S.port.close(); } catch {}
-  S.failedPort = S.port;
-  S.reader = null; S.writer = null; S.port = null;
-  S.connected = false;
-  updateConnUI();
-  if (S.reconnecting) S.reconnectTimer = setTimeout(tryAutoReconnect, 3000);
+async function failReconnectVerify(dev) {
+  dev = dev || loadedDevice;
+  const st = D(dev);
+  if (!st.awaitingReconnectVerify) return;
+  st.awaitingReconnectVerify = false;
+  st.reconnectVerifyTimer = null;
+  logDev(dev, "自動重連：該 COM 埠未回傳 ESP32 資料（可能不是 ESP32），關閉並換下一個埠重試…");
+  st.readGen++; // 作廢驗證中的 readLoop
+  st.keepReading = false;
+  try { if (st.reader) await st.reader.cancel(); } catch {}
+  try { if (st.writer) st.writer.releaseLock(); } catch {}
+  try { if (st.port) await st.port.close(); } catch {}
+  if (st.port) claimedPorts.delete(st.port);
+  st.failedPort = st.port;
+  st.reader = null; st.writer = null; st.port = null;
+  st.connected = false;
+  markGap(dev, true);
+  updateConnUI(); renderTabs();
+  if (D(dev).reconnecting) D(dev).reconnectTimer = setTimeout(() => tryAutoReconnect(dev), 3000);
 }
-async function tryAutoReconnect() {
-  if (!S.reconnecting || S.reconnectBusy || S.connected) return;
-  S.reconnectBusy = true;
+async function tryAutoReconnect(dev) {
+  dev = dev || loadedDevice;
+  const st = D(dev);
+  if (!st.reconnecting || st.reconnectBusy || st.connected) return;
+  st.reconnectBusy = true;
   try {
     const baudRate = parseInt($("baudSel").value, 10);
     const ports = await navigator.serial.getPorts();
-    // M5：重插後的新埠通常排在後面，先試；ESP32 常見 VID/PID 的埠優先；
-    // 上次讀取失敗的埠放最後（舊埠物件可能還在清單裡，先試它會立刻讀取
-    // 失敗又跳回重連中，造成已連線／重連中來回翻）
-    const ordered = [...ports].reverse();
+    // 只試未被其他板佔用的 port（不搶別板已用 port）；重插新埠排後面先試；
+    // ESP32 VID/PID 優先；上次失敗的埠放最後。
+    const free = ports.filter((port) => !claimedPorts.has(port) &&
+      !devices.some((d) => d !== dev && D(d).port === port));
+    const ordered = [...free].reverse();
     ordered.sort((a, b) =>
-      ((a === S.failedPort ? 10 : 0) + (isEsp32SerialPort(a) ? 0 : 1)) -
-      ((b === S.failedPort ? 10 : 0) + (isEsp32SerialPort(b) ? 0 : 1)));
+      ((a === st.failedPort ? 10 : 0) + (isEsp32SerialPort(a) ? 0 : 1)) -
+      ((b === st.failedPort ? 10 : 0) + (isEsp32SerialPort(b) ? 0 : 1)));
     for (const port of ordered) {
+      claimedPorts.add(port); // await 前佔位，兩板同時重連不搶同一 port
       try {
         await port.open({ baudRate });
-        S.port = port;
-        S.writer = port.writable.getWriter();
-        S.keepReading = true;
-        S.failedPort = null;
-        if (isEsp32SerialPort(port)) {
-          // VID/PID 已確認是 ESP32 轉接器：沿用舊行為，立即宣告成功
-          S.connected = true;
-          stopAutoReconnect();
-          updateConnUI();
-          log("自動重連成功，恢復數據接收。");
-          requestWakeLock();
-          if (S.calDone.length) {
-            try { await sendAdcValues(S.adc); log("已將本場次校正值送回裝置。"); }
-            catch (e) { log(`校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
-          }
-          try { await sleepMs(150); await sendRl(S.rl); S.rlSent = S.rl; }
-          catch (e) { log(`RL 送回失敗：${e.message}`); }
-          readLoop();
+        if (!devices.includes(dev)) { // 重連中被移除：關埠放棄，不復活該板
+          claimedPorts.delete(port);
+          try { await port.close(); } catch {}
           return;
         }
-        // M5：VID/PID 無法確認（非 ESP32 轉接器、或抓不到資訊）：先讀資料，
-        // 收到有效的 ESP32 行或 SELECT MOD 才宣告成功；逾時則關埠換下一個。
-        // 這段期間不算已連線、不送 y… ADC 指令。
-        S.awaitingReconnectVerify = true;
-        updateConnUI(); // 仍顯示「重連中…」，直到驗證通過
-        log("自動重連：已開啟一個未確認的 COM 埠，等待 ESP32 資料驗證…");
-        readLoop();
-        S.reconnectVerifyTimer = setTimeout(() => { failReconnectVerify(); }, NO_DATA_TIMEOUT_MS);
-        return; // 等驗證結果，不再試其他埠
-      } catch { /* 這個埠開不了就試下一個 */ }
+        const cur = D(dev);
+        cur.port = port;
+        cur.writer = port.writable.getWriter();
+        cur.keepReading = true;
+        cur.failedPort = null;
+        if (isEsp32SerialPort(port)) {
+          cur.connected = true;
+          stopAutoReconnect(dev);
+          updateConnUI(); renderTabs();
+          logDev(dev, "自動重連成功，恢復數據接收。");
+          requestWakeLock();
+          if (D(dev).calDone.length) {
+            try { await sendAdcValues(D(dev).adc, dev); logDev(dev, "已將本場次校正值送回裝置。"); }
+            catch (e) { logDev(dev, `校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
+          }
+          try { await sleepMs(150); await sendRl(D(dev).rl, dev); D(dev).rlSent = D(dev).rl; }
+          catch (e) { logDev(dev, `RL 送回失敗：${e.message}`); }
+          readLoop(dev);
+          return;
+        }
+        cur.awaitingReconnectVerify = true;
+        updateConnUI(); renderTabs();
+        logDev(dev, "自動重連：已開啟一個未確認的 COM 埠，等待 ESP32 資料驗證…");
+        readLoop(dev);
+        D(dev).reconnectVerifyTimer = setTimeout(() => { failReconnectVerify(dev); }, NO_DATA_TIMEOUT_MS);
+        return;
+      } catch { claimedPorts.delete(port); /* 這個埠開不了就試下一個 */ }
     }
   } catch { /* 下一輪再試 */ }
-  finally { S.reconnectBusy = false; }
-  if (S.reconnecting) S.reconnectTimer = setTimeout(tryAutoReconnect, 3000);
+  finally { D(dev).reconnectBusy = false; }
+  if (D(dev).reconnecting) D(dev).reconnectTimer = setTimeout(() => tryAutoReconnect(dev), 3000);
 }
-async function handleUnexpectedDisconnect() {
-  if (!S.connected || S.reconnecting) return;
-  if (S.instrument !== "esp32" || S.kLink === "gpib") { log("裝置已拔除。"); disconnectSerial(); return; }
-  S.reconnecting = true; // 先佔旗標，避免 disconnect 事件與讀取錯誤兩路重複觸發
-  S.readGen++; // 作廢舊 readLoop：舊迴圈事後出錯不得再殺掉已接回的好連線
-  S.keepReading = false;
-  const closeTimeout = new Promise(r => setTimeout(r, 2000)); // close 卡住時不讓重連永遠等不到
-  try { if (S.reader) await Promise.race([S.reader.cancel(), closeTimeout]); } catch {}
-  try { if (S.writer) S.writer.releaseLock(); } catch {}
-  try { if (S.port) await Promise.race([S.port.close(), closeTimeout]); } catch {}
-  S.failedPort = S.port; // 下一輪重連先試別的埠，這個放最後
-  S.reader = null; S.writer = null; S.port = null;
-  S.connected = false;
-  clearNoDataTimer(); // M4：連線已斷，看門狗不用再等
-  releaseWakeLock(); // M2：斷線即放掉 Wake Lock，重連成功時再重新請求
-  updateConnUI();
-  log("連線異常，自動重連中（每 3 秒重試；按「斷開並換裝置」可停止）…");
-  tryAutoReconnect();
+async function handleUnexpectedDisconnect(dev) {
+  dev = dev || loadedDevice;
+  const st = D(dev);
+  if (!st.connected || st.reconnecting) return;
+  if (S.instrument !== "esp32" || S.kLink === "gpib") { log("裝置已拔除。"); disconnectSerial(dev); return; }
+  st.reconnecting = true; // 先佔旗標，避免 disconnect 事件與讀取錯誤兩路重複觸發
+  st.readGen++; // 作廢舊 readLoop
+  st.keepReading = false;
+  markGap(dev, true); // 合併 CSV 該板欄位留空，不跨 gap forward-fill
+  const closeTimeout = new Promise(r => setTimeout(r, 2000));
+  try { if (st.reader) await Promise.race([st.reader.cancel(), closeTimeout]); } catch {}
+  try { if (st.writer) st.writer.releaseLock(); } catch {}
+  try { if (st.port) await Promise.race([st.port.close(), closeTimeout]); } catch {}
+  if (st.port) claimedPorts.delete(st.port);
+  const cur = D(dev);
+  cur.failedPort = cur.port;
+  cur.reader = null; cur.writer = null; cur.port = null;
+  cur.connected = false;
+  clearNoDataTimer(dev);
+  releaseWakeLock(); // 還有其他板連著時 releaseWakeLock 會保留
+  updateConnUI(); renderTabs();
+  if (dev === activeDevice) markChannelGridDisconnected();
+  logDev(dev, "連線異常，自動重連中（每 3 秒重試；按「斷開並換裝置」可停止）…");
+  tryAutoReconnect(dev);
 }
 
-async function disconnectSerial() {
-  stopAutoReconnect();
-  S.keepReading = false;
-  clearNoDataTimer(); // M4：已手動斷開，看門狗不用再等
-  releaseWakeLock(); // M2：斷開即放掉 Wake Lock
-  // M6：斷開前先把未寫出的分段資料寫出（資料夾模式追加寫入／下載模式觸發下載），
-  // 避免上一場的段尾資料因斷開而遺失。
-  if ((S.csvRows.length || S.prevDownloadRows.length) && S.hasData) {
+async function disconnectSerial(dev) {
+  dev = dev || activeDevice;
+  const st = D(dev);
+  stopAutoReconnect(dev);
+  st.keepReading = false;
+  clearNoDataTimer(dev);
+  markGap(dev, true);
+  // M6：斷開前先把未寫出的分段資料寫出（多裝置：各板＋合併同一節奏）
+  if ((st.csvRows.length || st.prevDownloadRows.length) && st.hasData) {
     try { await flushSegment(); } catch {}
   }
   if (S.instrument === "agilent") S.a.measuring = false;
-  // Keithley：先關 Output 並驗證（安全）
-  if (S.instrument === "keithley" && S.connected && S.k.outputOn) {
+  if (S.instrument === "keithley" && D(dev).connected && S.k.outputOn) {
     try {
       await scpiWrite(":OUTP OFF");
       await new Promise((r) => setTimeout(r, 300));
-      const st = await scpiQuery(":OUTP?", 2000).catch(() => null);
+      const stOut = await scpiQuery(":OUTP?", 2000).catch(() => null);
       S.k.outputOn = false;
-      if (st && st.trim() !== "0" && st.trim() !== "+0") {
-        recordEvent("SAFETY", "OUTPUT OFF 未驗證：" + st);
+      if (stOut && stOut.trim() !== "0" && stOut.trim() !== "+0") {
+        recordEvent("SAFETY", "OUTPUT OFF 未驗證：" + stOut);
         log("警告：無法確認 Output 已關閉，請檢查儀器面板。");
       } else {
         recordEvent("OUTPUT", "OFF");
@@ -352,32 +989,35 @@ async function disconnectSerial() {
     } catch (e) { log("關閉 Output 失敗：" + e.message); }
     S.k.outputOn = false;
   }
-  try { if (S.reader) await S.reader.cancel(); } catch {}
-  try { if (S.writer) { S.writer.releaseLock(); } } catch {}
-  try { if (S.port) await S.port.close(); } catch {}
-  // GPIB 橋接：送 close 並關 WebSocket（Output 已在上方經 SCPI 關閉）
+  const cur = D(dev);
+  try { if (cur.reader) await cur.reader.cancel(); } catch {}
+  try { if (cur.writer) { cur.writer.releaseLock(); } } catch {}
+  try { if (cur.port) await cur.port.close(); } catch {}
+  if (cur.port) claimedPorts.delete(cur.port);
   if (S.kLink === "gpib" && S.ws) {
     try { await gpibRpc({ type: "close" }, 2000); } catch {}
     try { S.ws.close(); } catch {}
     S.ws = null;
   }
-  // 保留 S.port：下次按連接可直接重開，不用再選一次
-  S.reader = null; S.writer = null;
-  S.connected = false;
-  S.calDone = [];
-  updateCalIndicators();
-  updateConnUI();
-  log("已斷開連線。");
+  // 保留 port：下次按連接可直接重開，不用再選一次
+  cur.reader = null; cur.writer = null;
+  cur.connected = false;
+  cur.calDone = [];
+  releaseWakeLock();
+  if (dev === activeDevice) { updateCalIndicators(); markChannelGridDisconnected(); }
+  updateConnUI(); renderTabs();
+  logDev(dev, "已斷開連線。");
 }
 
-async function forgetDevice() {
+async function forgetDevice(dev) {
+  dev = dev || activeDevice;
   if (S.kLink === "gpib") { log("GPIB 橋接模式沒有 COM 埠可換。"); return; }
   try {
-    const port = S.port || (await navigator.serial.getPorts())[0];
-    if (port) { try { await port.forget(); } catch {} }
+    const port = D(dev).port;
+    if (port) { claimedPorts.delete(port); try { await port.forget(); } catch {} }
   } catch {}
-  S.port = null;
-  log("已忘記裝置，下次連接會重新跳出選擇器。");
+  D(dev).port = null;
+  logDev(dev, "已忘記裝置，下次連接會重新跳出選擇器。");
 }
 
 /* ---------------- Keithley GPIB 橋接（NI GPIB-USB-HS 經本機 bridge.py） ----------------
@@ -539,7 +1179,7 @@ async function keithleySetup(port, baudRate) {
   S.connected = true;
   S.keepReading = true;
   updateConnUI();
-  readLoop(); // SCPI 回應經 handleText → kHandleText
+  readLoop(activeDevice); // SCPI 回應經 handleText → kHandleText
   recordEvent("CONNECT", `Keithley 2400（${baudRate} baud, RS-232 直連）`);
   try {
     await keithleyInitScpi();
@@ -761,7 +1401,7 @@ async function agilentSetup(port, baudRate) {
   S.connected = true;
   S.keepReading = true;
   updateConnUI();
-  readLoop(); // SCPI 回應經 handleText → kHandleText
+  readLoop(activeDevice); // SCPI 回應經 handleText → kHandleText
   recordEvent("CONNECT", `Agilent 34401A（${baudRate} baud, RS-232 直連）`);
   try {
     await agilentInitScpi();
@@ -893,21 +1533,22 @@ async function aExportExcel() {
   }
 }
 
-async function readLoop() {
-  const myGen = ++S.readGen; // 世代戳：重連後舊迴圈的錯誤不得觸發新連線的重連
+async function readLoop(dev) {
+  dev = dev || loadedDevice;
+  const myGen = ++D(dev).readGen; // 世代戳：重連後舊迴圈的錯誤不得觸發新連線的重連
   const decoder = new TextDecoderStream();
-  S.port.readable.pipeTo(decoder.writable).catch(() => {});
-  S.reader = decoder.readable.getReader();
-  while (S.keepReading && myGen === S.readGen) {
+  D(dev).port.readable.pipeTo(decoder.writable).catch(() => {});
+  D(dev).reader = decoder.readable.getReader();
+  const myReader = D(dev).reader;
+  while (D(dev).keepReading && myGen === D(dev).readGen) {
     let res;
     try {
-      res = await S.reader.read();
+      res = await myReader.read();
     } catch (e) {
-      // 只有串流讀取本身失敗才算斷線、進自動重連
-      if (S.keepReading && myGen === S.readGen) {
+      if (D(dev).keepReading && myGen === D(dev).readGen) {
         if (S.instrument === "esp32" && S.kLink !== "gpib") {
-          log(`讀取錯誤：${e.message}，進入自動重連。`);
-          handleUnexpectedDisconnect();
+          logDev(dev, `讀取錯誤：${e.message}，進入自動重連。`);
+          handleUnexpectedDisconnect(dev);
         } else log(`讀取中斷：${e.message}`);
       }
       return;
@@ -915,33 +1556,36 @@ async function readLoop() {
     const { value, done } = res;
     if (done) break;
     if (value) {
-      // 資料處理（UI 更新）出錯只記錄，不當成斷線重連
-      try { handleText(value); }
-      catch (e) { log(`資料處理錯誤：${e.message}`); }
+      try { handleText(value, dev); }
+      catch (e) { logDev(dev, `資料處理錯誤：${e.message}`); }
     }
   }
 }
 
-async function writeLine(text) {
-  if (S.kLink === "gpib") {
+/* 指令只送目標板：dev 未指定時送目前載入板（平時＝目前分頁）。
+ * 非同步回呼必須傳入捕捉的 dev，否則切分頁後會串板。 */
+async function writeLine(text, dev) {
+  if (S.kLink === "gpib" && S.instrument !== "esp32") {
     if (!S.ws || S.ws.readyState !== WebSocket.OPEN) throw new Error("GPIB 橋接未連線");
     S.ws.send(JSON.stringify({ type: "line", cmd: text.trim() }));
     return;
   }
-  if (!S.writer) throw new Error("尚未連線");
-  await S.writer.write(new TextEncoder().encode(text));
+  await cmdRouter.send(text, dev || loadedDevice);
 }
 
-function handleText(chunk) {
-  // SCPI 儀器（Keithley / Agilent）共用行協定配對
+function handleText(chunk, dev) {
   if (S.instrument === "keithley" || S.instrument === "agilent") { kHandleText(chunk); return; }
-  S.lineBuf += chunk;
-  let idx;
-  while ((idx = S.lineBuf.indexOf("\n")) >= 0) {
-    const line = S.lineBuf.slice(0, idx).trim();
-    S.lineBuf = S.lineBuf.slice(idx + 1);
-    if (line) handleLine(line);
-  }
+  dev = dev || loadedDevice;
+  // 背景板：同步 swap in 處理整批行，處理完 swap 回（臨界區內無 await）
+  withDevice(dev, () => {
+    S.lineBuf += chunk;
+    let idx;
+    while ((idx = S.lineBuf.indexOf("\n")) >= 0) {
+      const line = S.lineBuf.slice(0, idx).trim();
+      S.lineBuf = S.lineBuf.slice(idx + 1);
+      if (line) handleLine(line);
+    }
+  });
 }
 
 // 丟棄行計數：每行不完整資料都計數，日誌至多每 10 秒記一次，避免洗版
@@ -956,6 +1600,7 @@ function noteDroppedLine() {
 
 /* ---------------- 協定解析 ---------------- */
 function handleLine(line, atMs) {
+  const dev = loadedDevice; // 本行屬於載入中的板；非同步回呼捕捉此 dev
   // atMs（選用，預覽三角波模擬補點用）：指定此行資料的時間戳（performance.now() 刻度），
   // 不傳則用當下時間；實體序列埠一律不傳。
   if (line.includes("SELECT MOD")) {
@@ -963,16 +1608,17 @@ function handleLine(line, atMs) {
     // 校正值時，韌體校正值已回到預設，須把 S.adc 送回；初次連接時
     // S.hasData 仍為 false，不送回（依 2026-11-01 決定，每次開機重新校正）。
     const resendCal = S.hasData && S.calDone.length > 0;
-    writeLine("1\n").then(async () => {
+    writeLine("1\n", dev).then(async () => {
       // RL 是硬體常數（非本場次校正），板子重開一定回到 47000，所以
       // 不論本場次有無校正值都先送回；校正值仍照舊規則（本場次有才送）。
-      try { await sendRl(S.rl); S.rlSent = S.rl; }
-      catch (e) { log(`RL 送回失敗：${e.message}`); }
+      // await 後重讀 D(dev)：期間切分頁也不串板。
+      try { await sendRl(D(dev).rl, dev); D(dev).rlSent = D(dev).rl; }
+      catch (e) { logDev(dev, `RL 送回失敗：${e.message}`); }
       if (!resendCal) return;
-      try { await sendAdcValues(S.adc); log("裝置疑似重啟，已將本場次校正值送回裝置。"); }
-      catch (e) { log(`校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
-    }).catch((e) => log(`回寫 SELECT MOD 失敗：${e.message}`));
-    confirmReconnectVerified(); // M5：SELECT MOD 也算 ESP32 驗證通過
+      try { await sendAdcValues(D(dev).adc, dev); logDev(dev, "裝置疑似重啟，已將本場次校正值送回裝置。"); }
+      catch (e) { logDev(dev, `校正值送回失敗：${e.message}，請手動重跑自動校正。`); }
+    }).catch((e) => logDev(dev, `回寫 SELECT MOD 失敗：${e.message}`));
+    confirmReconnectVerified(dev); // M5：SELECT MOD 也算 ESP32 驗證通過
     return;
   }
   if (!line.includes("TEMP") || !line.includes("HUMD")) { noteDroppedLine(); return; }
@@ -1016,14 +1662,15 @@ function handleLine(line, atMs) {
     S.lastDetectLog = "";
     S.channels = detected;
     S.hasData = true;
-    clearNoDataTimer(); // M4：收到第一筆有效資料行，看門狗解除
+    clearNoDataTimer(dev); // M4：收到第一筆有效資料行，看門狗解除
     for (const ch of S.channels) {
       S.accum[ch] = []; S.dataBuf[ch] = []; S.sensBuf[ch] = []; S.sensBufInv[ch] = []; S.seq[ch] = 0;
       mainChart.setSeries(ch, channelColorOf(ch));
     }
-    log(`自動偵測完成：${S.channels.length} 通道（${S.channels.join(",")}）。`);
-    mainChart.resetVisible(); renderChannelGrid();
-    refreshAutoCalChannels();
+    logDev(dev, `自動偵測完成：${S.channels.length} 通道（${S.channels.join(",")}）。`);
+    mainChart.resetVisible(); // 操作的是本板 swap in 的圖表狀態
+    if (loadedDevice === activeDevice) { renderChannelGrid(); refreshAutoCalChannels(); }
+    renderTabs();
   }
   const parsed = {};
   for (const m of matches) {
@@ -1033,7 +1680,7 @@ function handleLine(line, atMs) {
   const missing = S.channels.filter((ch) => !(ch in parsed));
   if (missing.length === S.channels.length) { noteDroppedLine(); return; }
   if (missing.length) noteDroppedLine(); // 部分缺值：計數後仍記錄，缺值欄留空
-  confirmReconnectVerified(); // M5：完整有效的 ESP32 資料行，驗證通過
+  confirmReconnectVerified(dev); // M5：完整有效的 ESP32 資料行，驗證通過
 
   const tm = line.match(/([-0-9.]+)TEMP/);
   const hm = line.match(/([-0-9.]+)HUMD/);
@@ -1066,7 +1713,7 @@ function recordSample(recordSec) {
   const avgH = S.humdAcc.length ? S.humdAcc.reduce((x, y) => x + y, 0) / S.humdAcc.length : 0;
   S.tempAcc = []; S.humdAcc = [];
 
-  if (!S.hasR0) { S.r0 = { ...avg }; S.hasR0 = true; log("R0 已自動擷取（首筆平均值）。"); }
+  if (!S.hasR0) { S.r0 = { ...avg }; S.hasR0 = true; logDev(loadedDevice, "R0 已自動擷取（首筆平均值）。"); }
 
   pushBuf(S.timeBuf, recordSec);
   pushBuf(S.tempBuf, avgT); pushBuf(S.humdBuf, avgH);
@@ -1095,8 +1742,11 @@ function recordSample(recordSec) {
     S.recSensRows.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sens[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime]);
     S.recSensRowsInv.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sensInv[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime]);
   }
-  // 補點期間（S.suppressUI）只寫資料不重畫，最後一點再一次重畫，避免回來時連畫幾百次卡住。
-  if (!S.suppressUI) updateLiveUI(avg, S.sensRatio === "R/R0" ? sens : sensInv, avgT, avgH, recordSec);
+  mergedPush(loadedDevice, row, timerSec, dateTime); // 合併 CSV：forward-fill／gap 留空
+  // 只重繪目前分頁；背景板（suppressUI）只收數據。
+  if (!S.suppressUI && loadedDevice === activeDevice) {
+    updateLiveUI(avg, S.sensRatio === "R/R0" ? sens : sensInv, avgT, avgH, recordSec);
+  }
 }
 
 // 計時開始時自動擷取 R0：取「按下計時前 5 秒」那一刻的原始讀值
@@ -1122,7 +1772,7 @@ function captureR0FromHistory() {
   if (!n) { log("自動擷取 R0：計時開始前 5 秒無有效讀值，保留既有 R0。"); return; }
   S.hasR0 = true;
   // 圖與 CSV 一致：既有點維持舊基準、不重算，之後的新資料才用新 R0
-  log(`R0 已自動擷取（計時開始前 5 秒即時值，${n} 通道）。`);
+  logDev(loadedDevice, `R0 已自動擷取（計時開始前 5 秒即時值，${n} 通道）。`);
 }
 
 // 依目前模式與靈敏度比值（R/R0 或 R0/R）重建主圖序列
@@ -1182,6 +1832,7 @@ function applyChartPage() {
 }
 
 function renderChartLegend() {
+  if (loadedDevice !== activeDevice) return;
   const el = $("chartLegend"); if (!el) return;
   const list = S.channels.length
     ? (S.chView === "all" ? S.channels : S.channels.slice(S.chPage * 16, S.chPage * 16 + 16))
@@ -1205,6 +1856,7 @@ function applyLegendMode() {
 }
 
 function updateLiveUI(avg, sens, avgT, avgH, recordSec) {
+  if (loadedDevice !== activeDevice) return; // 背景板不重繪目前分頁
   $("modTemp").textContent = avgT.toFixed(2);
   $("modHumd").textContent = avgH.toFixed(2);
 
@@ -1250,6 +1902,7 @@ function updateLiveUI(avg, sens, avgT, avgH, recordSec) {
 }
 
 function renderChannelGrid() {
+  if (loadedDevice !== activeDevice) return;
   const grid = $("chGrid");
   grid.innerHTML = "";
   const isAll = S.chView === "all";
@@ -1281,6 +1934,7 @@ function renderChannelGrid() {
       const offNow = !mainChart.isEffectivelyVisible(ch);
       d.classList.toggle("off", offNow); badge.classList.toggle("off", offNow);
       mainChart.redraw(); renderChartLegend();
+      saveDevicesConfig(); // hiddenChannels 逐板存檔
     };
     grid.appendChild(d);
   }
@@ -1316,6 +1970,7 @@ function drawSpark(cv, vals, color) {
 }
 
 function refreshSparks() {
+  if (loadedDevice !== activeDevice) return;
   const sensMode = S.mode === "SENSITIVITY";
   for (const ch of S.channels) {
     const el = document.querySelector(`[data-ch="${ch}"]`);
@@ -1330,6 +1985,8 @@ function refreshSparks() {
 
 /* ---------------- 連線 UI ---------------- */
 function updateConnUI() {
+  renderTabs();
+  if (loadedDevice !== activeDevice) return; // 背景板狀態只反映在分頁圓點
   $("btnConnect").disabled = S.connected;
   $("btnDisconnect").disabled = !S.connected && !S.reconnecting; // 重連中也要能手動斷開停止
   $("connStatus").classList.toggle("on", S.connected);
@@ -1338,6 +1995,7 @@ function updateConnUI() {
 }
 // 流程顏色提醒（只提醒，不擋操作）：連上後自動校正亮主色；全部組別校完換開始記錄亮主色；記錄中兩者都回復原色
 function updateWorkflowUI() {
+  if (loadedDevice !== activeDevice) return;
   const totalGroups = S.channels.length > 16 ? 8 : 4;
   const allDone = Array.isArray(S.calDone) && S.calDone.length >= totalGroups;
   const esp = S.connected && S.instrument === "esp32" && !S.recording;
@@ -1347,6 +2005,7 @@ function updateWorkflowUI() {
   if (recBtn) recBtn.classList.toggle("primary", esp && allDone);
 }
 function updateCalIndicators() {
+  if (loadedDevice !== activeDevice) return;
   for (let g = 0; g < 8; g++) {
     const el = $(`adcCal${g + 1}`);
     if (el) el.classList.toggle("done", Array.isArray(S.calDone) && S.calDone.includes(g));
@@ -1356,24 +2015,45 @@ function updateCalIndicators() {
 // M6：新場次開始前，先把上一場未寫出的資料存下來再清空。
 // 記錄中的資料一律走 stopRecording(true)（使用者可見的存檔）；分段緩衝先 flush。
 // 只有存檔完成（或使用者取消存檔）後才清空，避免手動斷開再連接時整段記錄被靜默丟棄。
-async function resetSession() {
-  clearNoDataTimer(); // M4：舊場次的看門狗作廢，由 esp32Setup 重新武裝
-  if ((S.csvRows.length || S.prevDownloadRows.length) && S.hasData) {
+async function resetSession(dev) {
+  dev = dev || loadedDevice;
+  const st = D(dev);
+  clearNoDataTimer(dev);
+  const othersHaveData = devices.some((d) => d !== dev && D(d).hasData);
+  if ((st.csvRows.length || st.prevDownloadRows.length) && st.hasData) {
     try { await flushSegment(); } catch {}
   }
-  if (S.recording) await stopRecording(true);
-  Object.assign(S, {
-    channels: [], hasData: false, pendingChannels: null, lastDetectLog: "", startTime: performance.now(), lastRecordSec: 0,
+  // 共用紀錄只在沒有其他板有資料時才停；新板加入紀錄中不打斷其他板
+  if (S.recording && !othersHaveData) await stopRecording(true);
+  if (!othersHaveData && !S.recording) {
+    S.startTime = performance.now(); // 共用紀錄時鐘（合併 CSV 對齊軸）
+    mergedSeg = new OMXMulti.MergedRecorder({ measureGas: S.measureGas });
+    S.segBaseStamp = null; S.mergedSegFileHandle = null; S.mergedSegLabelRow = null;
+    archivedDevices = [];
+  }
+  const cur = D(dev);
+  Object.assign(cur, {
+    channels: [], hasData: false, pendingChannels: null, lastDetectLog: "",
+    lastRecordSec: othersHaveData ? (performance.now() - S.startTime) / 1000 - S.interval : 0,
     accum: {}, tempAcc: [], humdAcc: [],
     timeBuf: [], dataBuf: {}, sensBuf: {}, sensBufInv: {}, tempBuf: [], humdBuf: [],
     r0: {}, hasR0: false, rawHist: {}, csvRows: [], prevDownloadRows: [], lineBuf: "",
     seq: {}, droppedLines: 0, lastDropWarn: 0,
-    segStart: performance.now(), segFileHandle: null, segLabelRow: null, segLabelDirty: false, calDone: [],
+    segFileHandle: null, segLabelRow: null, segLabelDirty: false, calDone: [],
   });
-  mainChart.clear(); mainChart.resetVisible();
-  $("chGrid").innerHTML = "";
-  $("chartInfo").textContent = "等待資料…";
-  updateCalIndicators(); updateWorkflowUI();
+  cur._chart = freshChartState();
+  if (!othersHaveData) S.segStart = performance.now();
+  markGap(dev, true);
+  dev.rairStale = false;
+  if (dev === loadedDevice) {
+    applyChartState(cur._chart);
+    if (typeof mainChart !== "undefined" && mainChart) { mainChart.clear(); mainChart.resetVisible(); }
+    snapshotLoaded();
+    $("chGrid").innerHTML = "";
+    $("chartInfo").textContent = "等待資料…";
+    updateCalIndicators(); updateWorkflowUI();
+  }
+  renderTabs();
 }
 
 /* ---------------- 儀器切換 ---------------- */
@@ -1434,7 +2114,10 @@ function updateConnModeUI() {
 }
 async function setInstrument(mode) {
   if (mode !== "esp32" && mode !== "keithley" && mode !== "agilent") return;
-  if (S.connected) await disconnectSerial();
+  if (mode !== "esp32" && devices.length && activeDevice !== devices[0]) switchDevice(devices[0]);
+  for (const dev of [...devices]) {
+    if (D(dev).connected || D(dev).reconnecting) await disconnectSerial(dev);
+  }
   S.instrument = mode;
   applyInstrumentUI(mode);
   const c = store.load();
@@ -1456,7 +2139,7 @@ function fmtDateTime(d) {
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
-function csvHeader() {
+function csvHeader(dev) {
   if (S.instrument === "keithley") {
     return ["Time(s)", "V_set(V)", "V_meas(V)", "I_meas(A)", "R(Ohm)", "R0(Ohm)",
       "R0/R", "R/R0", "dR_R0(%)", "dR_R(%)", "Compliance"];
@@ -1464,32 +2147,34 @@ function csvHeader() {
   if (S.instrument === "agilent") {
     return ["Time(s)", "Function", "Reading", "Unit"];
   }
-  return ["Time(s)", ...S.channels, "TEMP", "HUMD", S.measureGas ? "濃度(ppm/c.c.)" : "Timer(s)", "DateTime"];
+  const channels = dev ? D(dev).channels : S.channels;
+  return ["Time(s)", ...channels, "TEMP", "HUMD", S.measureGas ? "濃度(ppm/c.c.)" : "Timer(s)", "DateTime"];
 }
 // CSV 儲存格跳脫（標籤是使用者輸入，可能含逗號／引號）
-function csvCell(v) {
-  const s = String(v);
-  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-}
+function csvCell(v) { return OMXMulti.csvCell(v); }
 // 標籤列（ESP32 專用）：第 1 列放 Sensor 標籤，對齊各通道欄；無標籤留空。
-// 其餘儀器沒有通道標籤，不加此列。
-function csvLabelRow() {
+function csvLabelRow(dev) {
   if (S.instrument !== "esp32") return null;
-  const tags = sensorTags();
-  return ["", ...S.channels.map((ch) => csvCell(tags[ch] || "")), "", "", S.measureGas || "", ""];
+  const tags = sensorTags(dev);
+  const channels = dev ? D(dev).channels : S.channels;
+  return ["", ...channels.map((ch) => csvCell(tags[ch] || "")), "", "", S.measureGas || "", ""];
 }
-function buildCSVText(rows) {
-  const labelRow = csvLabelRow();
-  const head = labelRow ? [labelRow, csvHeader()] : [csvHeader()];
+function buildCSVText(rows, dev) {
+  const labelRow = csvLabelRow(dev);
+  const head = labelRow ? [labelRow, csvHeader(dev)] : [csvHeader(dev)];
   return "\uFEFF" + [...head, ...rows].map((r) => r.join(",")).join("\r\n");
 }
-function downloadCSV(filename, rows) {
+function downloadText(filename, text) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([buildCSVText(rows)], { type: "text/csv;charset=utf-8" }));
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
+function downloadCSV(filename, rows, dev) {
+  downloadText(filename, buildCSVText(rows, dev));
+}
+
 function stamp() {
   const d = new Date(), p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
@@ -1499,93 +2184,154 @@ function stamp() {
 // M7：下載模式無法確認瀏覽器是否真的存下檔案，所以下載觸發後不直接丟棄
 // 本段資料——先移到 prevDownloadRows，下次分段再隨新資料一併下載一次，
 // 之後才丟棄（每段至少被提供下載兩次）；只有資料夾寫入成功才立即清空。
+async function appendRowsToFile(handle, labelRow, header, rows) {
+  const f = await handle.getFile();
+  const body = rows.map((r) => r.join(",")).join("\r\n") + "\r\n";
+  const head = labelRow ? labelRow.join(",") + "\r\n" + header.join(",") : header.join(",");
+  const text = (f.size === 0 ? "\uFEFF" + head + "\r\n" : "") + body;
+  const w = await handle.createWritable({ keepExistingData: true });
+  await w.seek(f.size);
+  await w.write(text);
+  await w.close();
+  return f.size === 0;
+}
 async function flushSegment() {
-  if (S.segBusy || (!S.csvRows.length && !S.prevDownloadRows.length) || !S.hasData) return;
+  if (S.segBusy) return;
+  const all = allDevicesForExport();
+  // 同步切出各板與合併的本批，await 寫入期間新資料留在緩衝不被清掉
+  const batches = all.map((dev) => ({
+    dev,
+    prev: [...D(dev).prevDownloadRows],
+    batch: D(dev).csvRows.splice(0),
+  }));
+  const mergedPrev = [...mergedSeg.prevDownloadRows];
+  const mergedBatch = mergedSeg.rows.splice(0);
+  const total = batches.reduce((n, b) => n + b.prev.length + b.batch.length, 0)
+    + mergedPrev.length + mergedBatch.length;
+  if (!total) return;
+  if (!all.some((d) => D(d).hasData) && !mergedBatch.length) {
+    for (const b of batches) D(b.dev).csvRows.unshift(...b.batch);
+    mergedSeg.rows.unshift(...mergedBatch);
+    return;
+  }
   S.segBusy = true;
-  // S1：先把本批從 S.csvRows 切出來，寫入期間（await）新到的資料留在 S.csvRows，不會被寫完後的清空一起丟掉
-  const prevN = S.prevDownloadRows.length;
-  const batch = S.csvRows.splice(0);
-  const rows = [...S.prevDownloadRows, ...batch];
+  const multi = all.length > 1 || mergedSeg.deviceCount() > 1;
+  const base = S.segBaseStamp || (S.segBaseStamp = stamp());
   try {
     if (S.dirHandle) {
-      // 同一場量測共用一個檔：首次分段建檔，之後追加
-      if (!S.segFileHandle) {
-        S.segFileHandle = await S.dirHandle.getFileHandle(`omx_${stamp()}.csv`, { create: true });
+      for (const b of batches) {
+        const rows = [...b.prev, ...b.batch];
+        if (!rows.length) { D(b.dev).prevDownloadRows = []; continue; }
+        const st = D(b.dev);
+        if (!st.segFileHandle) {
+          st.segFileHandle = await S.dirHandle.getFileHandle(
+            `omx_${base}${OMXMulti.boardSuffix(multi, b.dev.id)}.csv`, { create: true });
+        }
+        const labelRow = csvLabelRow(b.dev);
+        const created = await appendRowsToFile(st.segFileHandle, labelRow, csvHeader(b.dev), rows);
+        if (created) st.segLabelRow = labelRow ? labelRow.join(",") : null;
+        st.prevDownloadRows = [];
       }
-      const f = await S.segFileHandle.getFile();
-      const body = rows.map((r) => r.join(",")).join("\r\n") + "\r\n";
-      const labelRow = csvLabelRow();
-      const head = labelRow ? labelRow.join(",") + "\r\n" + csvHeader().join(",") : csvHeader().join(",");
-      const text = (f.size === 0 ? "\uFEFF" + head + "\r\n" : "") + body;
-      const w = await S.segFileHandle.createWritable({ keepExistingData: true });
-      await w.seek(f.size);
-      await w.write(text);
-      await w.close();
-      // 首次寫入時記下檔首標籤列，之後標籤改過可在自動儲存時更新。
-      if (f.size === 0) S.segLabelRow = labelRow ? labelRow.join(",") : null;
-      log(`分段存檔：已追加 ${rows.length} 筆 → 所選資料夾（同一檔案累積）。`);
-      S.prevDownloadRows = []; // 本批已寫入；寫入期間新到的資料仍在 S.csvRows，不清空
+      const mergedRows = [...mergedPrev, ...mergedBatch];
+      if (mergedSeg.deviceCount() > 1 && mergedRows.length) {
+        if (!S.mergedSegFileHandle) {
+          S.mergedSegFileHandle = await S.dirHandle.getFileHandle(
+            `omx_${base}_merged.csv`, { create: true });
+        }
+        const labelRow = mergedSeg.labelRow();
+        const created = await appendRowsToFile(
+          S.mergedSegFileHandle, labelRow, mergedSeg.header(), mergedRows);
+        if (created) S.mergedSegLabelRow = labelRow.join(",");
+      }
+      mergedSeg.prevDownloadRows = [];
+      log(`分段存檔：已追加 → 所選資料夾（${multi ? "各板原始＋合併檔" : "同一檔案累積"}）。`);
     } else {
-      // 下載模式無法追加，維持每段一個檔
       if (!S.downloadWarned) {
         S.downloadWarned = true;
         log("提醒：下載模式下瀏覽器可能阻擋多次自動下載，請在網址列允許本站自動下載多個檔案，否則分段檔可能無法儲存。");
       }
-      const filename = `omx_${stamp()}.csv`;
-      const text = buildCSVText(rows);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
-      a.download = filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-      log(`分段存檔：${filename}（${rows.length} 筆${prevN ? `，含上段未確認的 ${prevN} 筆` : ""}）→ 已下載（下載模式無法確認是否成功，本段將於下次分段再下載一次）。`);
-      S.prevDownloadRows = batch; // 下次再提供一次（沿用每段至少兩次的備援）
+      const dlStamp = stamp();
+      for (const b of batches) {
+        const rows = [...b.prev, ...b.batch];
+        if (!rows.length) continue;
+        const filename = `omx_${dlStamp}${OMXMulti.boardSuffix(multi, b.dev.id)}.csv`;
+        downloadText(filename, buildCSVText(rows, b.dev));
+        logDev(b.dev, `分段存檔：${filename}（${rows.length} 筆）→ 已下載（下載模式無法確認是否成功，本段將於下次分段再下載一次）。`);
+        D(b.dev).prevDownloadRows = b.batch; // 下次再提供一次
+      }
+      const mergedRows = [...mergedPrev, ...mergedBatch];
+      if (mergedSeg.deviceCount() > 1 && mergedRows.length) {
+        const filename = `omx_${dlStamp}_merged.csv`;
+        downloadText(filename, mergedSeg.buildText(mergedRows));
+        log(`分段存檔：${filename}（合併，${mergedRows.length} 筆）→ 已下載。`);
+        mergedSeg.prevDownloadRows = mergedBatch;
+      } else {
+        mergedSeg.prevDownloadRows = [];
+      }
     }
     S.segStart = performance.now();
   } catch (e) {
-    S.csvRows.unshift(...batch); // 寫入失敗：本批放回佇列，下次再試
-    log(`分段存檔失敗：${e.message}`);
+    for (const b of batches) D(b.dev).csvRows.unshift(...b.batch);
+    mergedSeg.rows.unshift(...mergedBatch);
+    log(`分段存檔失敗：${e.message}，資料保留待下次再試。`);
   } finally {
     S.segBusy = false;
-    // 標籤改過未更新到檔案時，在自動儲存後補更新。
-    if (S.segLabelDirty) { S.segLabelDirty = false; refreshSegLabelRow(); }
+    const dirty = allDevicesForExport().some((d) => D(d).segLabelDirty);
+    if (dirty) {
+      for (const d of allDevicesForExport()) D(d).segLabelDirty = false;
+      refreshSegLabelRow();
+    }
   }
 }
 
-// 更新分段檔首列的 Sensor 標籤列（標籤改過時；僅資料夾模式）。
-// 會重寫整個檔案（只換首列，其餘資料不動）；寫入中則標記，待寫完再補。
+// 更新分段檔首列標籤（各板原始檔＋合併檔；僅資料夾模式）。
+async function refreshOneLabelRow(handle, labelText, stored) {
+  if (!handle || labelText === stored) return stored;
+  const f = await handle.getFile();
+  let text = await f.text();
+  const hasBom = text.charCodeAt(0) === 0xFEFF;
+  const body = hasBom ? text.slice(1) : text;
+  const nl = body.indexOf("\r\n");
+  if (nl < 0) return stored;
+  const firstLine = body.slice(0, nl);
+  const rest = body.slice(nl + 2);
+  const newBody = firstLine.startsWith("Time(s),")
+    ? labelText + "\r\n" + body
+    : labelText + "\r\n" + rest;
+  const w = await handle.createWritable({ keepExistingData: false });
+  await w.write("\uFEFF" + newBody);
+  await w.close();
+  return labelText;
+}
 async function refreshSegLabelRow() {
-  if (!S.segFileHandle || !S.hasData) return;
-  const labelRow = csvLabelRow();
-  if (!labelRow) return;
-  const labelText = labelRow.join(",");
-  if (labelText === S.segLabelRow) return; // 沒變，不用重寫
-  if (S.segBusy) { S.segLabelDirty = true; return; }
+  const all = allDevicesForExport();
+  if (!all.some((d) => D(d).segFileHandle) && !S.mergedSegFileHandle) return;
+  if (S.segBusy) {
+    for (const d of all) D(d).segLabelDirty = true;
+    return;
+  }
   S.segBusy = true;
   try {
-    const f = await S.segFileHandle.getFile();
-    let text = await f.text();
-    const hasBom = text.charCodeAt(0) === 0xFEFF;
-    const body = hasBom ? text.slice(1) : text;
-    const nl = body.indexOf("\r\n");
-    if (nl < 0) return; // 檔案異常（無換行），不動
-    const firstLine = body.slice(0, nl);
-    const rest = body.slice(nl + 2);
-    // 首列若是標頭（舊檔無標籤列），在上方插入標籤列；否則換掉原標籤列。
-    const newBody = firstLine.startsWith("Time(s),")
-      ? labelText + "\r\n" + body
-      : labelText + "\r\n" + rest;
-    const w = await S.segFileHandle.createWritable({ keepExistingData: false });
-    await w.write("\uFEFF" + newBody);
-    await w.close();
-    S.segLabelRow = labelText;
-    S.segLabelDirty = false;
-    log("分段檔標籤列已更新。");
+    for (const dev of all) {
+      const st = D(dev);
+      if (!st.segFileHandle || !st.hasData) continue;
+      const labelRow = csvLabelRow(dev);
+      if (!labelRow) continue;
+      st.segLabelRow = await refreshOneLabelRow(st.segFileHandle, labelRow.join(","), st.segLabelRow);
+      st.segLabelDirty = false;
+    }
+    if (S.mergedSegFileHandle && mergedSeg.deviceCount() > 1) {
+      S.mergedSegLabelRow = await refreshOneLabelRow(
+        S.mergedSegFileHandle, mergedSeg.labelRow().join(","), S.mergedSegLabelRow);
+    }
   } catch (e) {
     log(`分段檔標籤列更新失敗：${e.message}`);
   } finally {
     S.segBusy = false;
-    if (S.segLabelDirty) { S.segLabelDirty = false; refreshSegLabelRow(); }
+    if (allDevicesForExport().some((d) => D(d).segLabelDirty)) {
+      for (const d of allDevicesForExport()) D(d).segLabelDirty = false;
+      refreshSegLabelRow();
+    }
   }
 }
 
@@ -1695,22 +2441,30 @@ async function writeTextToDir(dir, filename, text) {
 }
 // 儲存已記錄的三份資料（資料夾寫入優先，否則下載）；回傳是否已處置
 // （存檔成功或已觸發下載）。使用者取消時回傳 false，資料保留不清空。
-async function saveRecordedRows() {
-  if (!S.recResRows.length) return true;
-  const n = S.recResRows.length;
+function recordedFiles() {
+  const all = allDevicesForExport().filter((d) => D(d).recResRows.length);
+  const multi = allDevicesForExport().length > 1 || (mergedRec && mergedRec.deviceCount() > 1);
   const st = stamp();
-  const resName = `gas_resistance_${st}.csv`;
-  const sensName = `gas_sensitivity_R_R0_${st}.csv`;
-  const sensInvName = `gas_sensitivity_R0_R_${st}.csv`;
-  // 三檔只問一次位置：已選過分段資料夾就直接寫入該夾，否則彈一次
-  // 資料夾選擇、三檔都寫進去；資料夾寫入不可用或被取消時，才退回
-  // 原本的多次自動下載，避免資料沒存到。
+  const files = [];
+  for (const dev of all) {
+    const suf = OMXMulti.boardSuffix(multi, dev.id);
+    files.push({ name: `gas_resistance_${st}${suf}.csv`, text: buildCSVText(D(dev).recResRows, dev) });
+    files.push({ name: `gas_sensitivity_R_R0_${st}${suf}.csv`, text: buildCSVText(D(dev).recSensRows, dev) });
+    files.push({ name: `gas_sensitivity_R0_R_${st}${suf}.csv`, text: buildCSVText(D(dev).recSensRowsInv, dev) });
+  }
+  if (mergedRec && mergedRec.deviceCount() > 1 && mergedRec.rows.length) {
+    files.push({ name: `gas_resistance_${st}_merged.csv`, text: mergedRec.buildText(mergedRec.rows) });
+  }
+  return files;
+}
+async function saveRecordedRows() {
+  const files = recordedFiles();
+  if (!files.length) return true;
+  const n = allDevicesForExport().reduce((sum, d) => sum + D(d).recResRows.length, 0);
   let saved = false, cancelled = false;
   const tryDir = async (dir) => {
-    await writeTextToDir(dir, resName, buildCSVText(S.recResRows));
-    await writeTextToDir(dir, sensName, buildCSVText(S.recSensRows));
-    await writeTextToDir(dir, sensInvName, buildCSVText(S.recSensRowsInv));
-    log(`記錄停止，已寫入 ${dir.name}：${resName}、${sensName}、${sensInvName}（${n} 筆）。`);
+    for (const f of files) await writeTextToDir(dir, f.name, f.text);
+    log(`記錄停止，已寫入 ${dir.name}：${files.map((f) => f.name).join("、")}（共 ${n} 筆）。`);
   };
   if ("showDirectoryPicker" in window) {
     try {
@@ -1727,24 +2481,26 @@ async function saveRecordedRows() {
     }
   }
   if (!saved && !cancelled) {
-    downloadCSV(resName, S.recResRows);
-    downloadCSV(sensName, S.recSensRows);
-    downloadCSV(sensInvName, S.recSensRowsInv);
-    log(`記錄停止，已下載 ${n} 筆。`);
+    for (const f of files) downloadText(f.name, f.text);
+    log(`記錄停止，已下載 ${files.length} 個檔案（共 ${n} 筆）。`);
     saved = true;
   }
   return saved;
 }
 
-// S2：只有存檔成功（或已觸發下載）才清空；使用者取消儲存時保留資料，
-// 再按開始記錄會先重試儲存，不會被新記錄靜默蓋掉。
+// S2：只有存檔成功（或已觸發下載）才清空各板與合併緩衝；取消則全保留。
 async function stopRecording(download = true) {
   if (!S.recording) return;
   S.recording = false;
   updateRecUI();
   const saved = download ? await saveRecordedRows() : true;
   if (saved) {
-    S.recResRows = []; S.recSensRows = []; S.recSensRowsInv = [];
+    for (const dev of allDevicesForExport()) {
+      const st = D(dev);
+      st.recResRows = []; st.recSensRows = []; st.recSensRowsInv = [];
+    }
+    mergedRec = null;
+    archivedDevices = [];
   } else {
     log("記錄資料仍保留，再按開始記錄會先重試儲存。");
   }
@@ -1785,48 +2541,44 @@ function medianOf(arr) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
-async function waitForFreshSamples(ch, fromSeq, need, timeoutMs) {
+async function waitForFreshSamples(ch, fromSeq, need, timeoutMs, dev) {
+  dev = dev || loadedDevice;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    // 以單調計數 S.seq 判斷新樣本，不用 buffer 長度（buffer 滿 3600 後長度不再前進）
-    if ((S.seq[ch] || 0) >= fromSeq + need) return (S.dataBuf[ch] || []).slice(-need);
-    if (!S.connected) throw new Error("連線已中斷");
+    // 讀校正板自己的 seq/dataBuf（背景板快照由 withDevice 持續更新）
+    if ((D(dev).seq[ch] || 0) >= fromSeq + need) return (D(dev).dataBuf[ch] || []).slice(-need);
+    if (!D(dev).connected) throw new Error("連線已中斷");
     await sleepMs(200);
   }
   throw new Error("等不到新的量測資料（逾時）");
 }
-async function readChannelMedian(ch) {
-  // 韌體每通道是 20 筆滑動平均，改 Vcc 後約 6–8 秒才完全穩定：
-  // 等的樣本數以「約 7 秒」換算（至少 2 筆），再加 5 秒給韌體反應
+async function readChannelMedian(ch, dev) {
+  dev = dev || loadedDevice;
   const need = Math.max(2, Math.ceil(7 / (S.interval || 1)));
   const timeoutMs = Math.max(20000, (need + 2) * (S.interval || 1) * 1000 + 5000);
-  const samples = await waitForFreshSamples(ch, S.seq[ch] || 0, need, timeoutMs);
+  const samples = await waitForFreshSamples(ch, D(dev).seq[ch] || 0, need, timeoutMs, dev);
   return medianOf(samples);
 }
-async function sendAdcValues(vs) {
-  // 韌體：y＝Vcc1–Vcc4（A–P），x＝Vcc5–Vcc8（AA–PP）；兩行分開送，
-  // 中間留一點時間給韌體每輪迴圈逐字讀取
-  await writeLine("y" + vs.slice(0, 4).map(fmtAdc).join(" ") + "\n");
-  if (vs.length >= 8) {
-    await sleepMs(150);
-    await writeLine("x" + vs.slice(4, 8).map(fmtAdc).join(" ") + "\n");
-  }
+async function sendAdcValues(vs, dev) {
+  // y＝Vcc1–Vcc4（A–P），x＝Vcc5–Vcc8（AA–PP）；只送目標板
+  await cmdRouter.sendAdcValues(vs, dev || loadedDevice, sleepMs);
 }
-async function sendRl(v) {
-  // 韌體：r＝RL（全通道共用，unsigned long Ω）；字母後直接接整數
-  await writeLine("r" + Math.round(v) + "\n");
+async function sendRl(v, dev) {
+  await cmdRouter.sendRl(v, dev || loadedDevice);
 }
 async function applyRl() {
-  // 輸入框的值：驗證後寫入 S.rl、存檔；已連線且與上次送出的值不同才送 r 指令
+  // RL 逐板獨立：作用於目前分頁板
+  const dev = activeDevice;
   const v = parseFloat($("rlInput").value);
   if (!Number.isFinite(v) || v <= 0) { $("rlInput").value = S.rl; return; }
   S.rl = Math.round(v);
   $("rlInput").value = S.rl;
-  saveSettings();
+  saveSettings(); saveDevicesConfig();
   if (!S.connected || S.rl === S.rlSent) return;
-  try { await sendRl(S.rl); S.rlSent = S.rl; log(`RL 已設為 ${S.rl} Ω。`); }
-  catch (e) { log(`RL 送出失敗：${e.message}`); }
+  try { await sendRl(S.rl, dev); D(dev).rlSent = D(dev).rl; logDev(dev, `RL 已設為 ${D(dev).rl} Ω。`); }
+  catch (e) { logDev(dev, `RL 送出失敗：${e.message}`); }
 }
+
 // 自動校正通道選單：按 ADC 組分 8 色，4 個通道一色。
 // 淺色底＋深色字，展開的選單與收起的選單都看得清楚。
 const AUTO_CAL_GROUP_COLORS = ["#dbeafe", "#dcfce7", "#fef3c7", "#fce7f3", "#e0e7ff", "#ffedd5", "#ede9fe", "#cffafe"];
@@ -1835,6 +2587,7 @@ function autoCalGroupColor(ch) {
   return g >= 0 ? AUTO_CAL_GROUP_COLORS[g] : "";
 }
 function refreshAutoCalChannels() {
+  if (loadedDevice !== activeDevice) return;
   const sel = $("autoCalCh");
   if (!sel || !S.channels.length) return;
   const cur = sel.value;
@@ -1866,17 +2619,18 @@ async function autoCalibrate() {
   if (!Number.isFinite(target) || target <= 0) {
     log("自動校正失敗：校正電阻需為大於 0 的數字（kΩ）。"); return;
   }
-  if (!S.connected || S.instrument !== "esp32") {
+  const dev = activeDevice; // 校正釘住目前分頁板：切分頁不中斷、不串板
+  if (!D(dev).connected || S.instrument !== "esp32") {
     log("自動校正失敗：需先連接 ESP32。"); return;
   }
-  if (!S.hasData || !S.channels.includes(ch)) {
-    log(`自動校正失敗：尚未收到通道 ${ch} 的資料，請先連線並等首筆資料。`); return;
+  if (!D(dev).hasData || !D(dev).channels.includes(ch)) {
+    logDev(dev, `自動校正失敗：尚未收到通道 ${ch} 的資料，請先連線並等首筆資料。`); return;
   }
   const group = adcGroupForChannel(ch);
   if (group < 0 || group > 7) {
-    log(`自動校正失敗：通道 ${ch} 無法對應到 ADC1–ADC8。`); return;
+    logDev(dev, `自動校正失敗：通道 ${ch} 無法對應到 ADC1–ADC8。`); return;
   }
-  const orig = [...S.adc];
+  const orig = [...D(dev).adc];
   const origV = orig[group];
   const tol = target * 0.01;
   // 最佳值追蹤：最終留誤差最小的一組，而非最後一組；±1% 只是可接受門檻，不是停損點
@@ -1886,24 +2640,24 @@ async function autoCalibrate() {
     if (e < bestErr) { bestErr = e; bestV = v; bestVs = [...vs]; bestMeasured = m; }
     return e;
   };
-  autoCalRunning = true;
+  autoCalRunning = true; autoCalDevice = dev;
   $("btnAutoCal").disabled = true;
-  $("autoCalState").textContent = "校正中…";
+  if (dev === activeDevice) $("autoCalState").textContent = "校正中…";
   try {
-    log(`自動校正開始：通道 ${ch}（${adcGroupChannels(group)}，ADC${group + 1}）目標 ${target} kΩ，現值 ADC${group + 1}=${fmtAdc(origV)} V；請確認該通道已接上標準電阻。`);
-    let measured = await readChannelMedian(ch);
+    logDev(dev, `自動校正開始：通道 ${ch}（${adcGroupChannels(group)}，ADC${group + 1}）目標 ${target} kΩ，現值 ADC${group + 1}=${fmtAdc(origV)} V；請確認該通道已接上標準電阻。`);
+    let measured = await readChannelMedian(ch, dev);
     origErr = noteBest(origV, orig, measured);
-    log(`自動校正：通道 ${ch} 目前讀值 ${fmtR(measured)} kΩ（目標 ${target} kΩ，容許 ±1%）`);
+    logDev(dev, `自動校正：通道 ${ch} 目前讀值 ${fmtR(measured)} kΩ（目標 ${target} kΩ，容許 ±1%）`);
     // 試探一步，量出方向與斜率
     if (origV >= 6) throw new Error("參考電壓已在 6 V 上限，無法再向上試探");
     let sent = [...orig];
     const probeV = Math.min(6, origV + 0.02);
     sent[group] = probeV;
-    await sendAdcValues(sent);
-    const measuredProbe = await readChannelMedian(ch);
+    await sendAdcValues(sent, dev);
+    const measuredProbe = await readChannelMedian(ch, dev);
     noteBest(probeV, sent, measuredProbe);
     let slope = (measuredProbe - measured) / (probeV - origV); // kΩ / V
-    log(`自動校正：試探 ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(probeV)} V，讀值 ${fmtR(measured)}→${fmtR(measuredProbe)} kΩ`);
+    logDev(dev, `自動校正：試探 ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(probeV)} V，讀值 ${fmtR(measured)}→${fmtR(measuredProbe)} kΩ`);
     if (!Number.isFinite(slope) || Math.abs(slope) < 0.5) {
       throw new Error("試探變化太小，無法判斷調整方向（讀值不穩或該組 ADC 不影響此通道）");
     }
@@ -1919,8 +2673,8 @@ async function autoCalibrate() {
       if (nextV === curV) break;
       const prevV = curV, prevMeasured = curMeasured;
       sent = [...sent]; sent[group] = nextV;
-      await sendAdcValues(sent);
-      curMeasured = await readChannelMedian(ch);
+      await sendAdcValues(sent, dev);
+      curMeasured = await readChannelMedian(ch, dev);
       curV = nextV;
       if (Math.abs(nextV - prevV) > 0.0005 && Math.abs(curMeasured - prevMeasured) > 0.05) {
         const ns = (curMeasured - prevMeasured) / (nextV - prevV);
@@ -1929,41 +2683,43 @@ async function autoCalibrate() {
       const prevBest = bestErr;
       noteBest(curV, sent, curMeasured);
       if (bestErr < prevBest) noImprove = 0; else noImprove++;
-      log(`自動校正：第 ${i + 1} 次調整 ADC${group + 1}=${fmtAdc(curV)} V，讀值 ${fmtR(curMeasured)} kΩ`);
+      logDev(dev, `自動校正：第 ${i + 1} 次調整 ADC${group + 1}=${fmtAdc(curV)} V，讀值 ${fmtR(curMeasured)} kΩ`);
     }
     // 回到最佳值（若板子目前不在最佳值上，先送回）
-    if (curV !== bestV) { await sendAdcValues(bestVs); }
-    S.adc = bestVs; saveSettings();
+    if (curV !== bestV) { await sendAdcValues(bestVs, dev); }
+    D(dev).adc = bestVs; saveDevicesConfig(); if (dev === activeDevice) saveSettings();
     if (bestErr <= tol) {
-      if (!S.calDone.includes(group)) S.calDone.push(group);
+      if (!D(dev).calDone.includes(group)) D(dev).calDone.push(group);
       updateCalIndicators(); updateWorkflowUI();
-      $("autoCalState").textContent = `已校正：ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
-      log(`自動校正完成：通道 ${ch} ${fmtR(bestMeasured)} kΩ，ADC${group + 1} 由 ${fmtAdc(origV)} V 改為 ${fmtAdc(bestV)} V（y${bestVs.slice(0, 4).map(fmtAdc).join(" ")} / x${bestVs.slice(4, 8).map(fmtAdc).join(" ")}）。`);
+      if (dev === activeDevice) $("autoCalState").textContent = `已校正：ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
+      logDev(dev, `自動校正完成：通道 ${ch} ${fmtR(bestMeasured)} kΩ，ADC${group + 1} 由 ${fmtAdc(origV)} V 改為 ${fmtAdc(bestV)} V（y${bestVs.slice(0, 4).map(fmtAdc).join(" ")} / x${bestVs.slice(4, 8).map(fmtAdc).join(" ")}）。`);
     } else if (bestV !== origV) {
-      $("autoCalState").textContent = `未達 ±1%，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
-      log(`自動校正未達 ±1%（最佳 ${fmtR(bestMeasured)} kΩ），已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
+      if (dev === activeDevice) $("autoCalState").textContent = `未達 ±1%，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
+      logDev(dev, `自動校正未達 ±1%（最佳 ${fmtR(bestMeasured)} kΩ），已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
     } else {
-      try { await sendAdcValues(orig); } catch { /* 還原失敗也如實記錄 */ }
-      S.adc = orig;
-      $("autoCalState").textContent = "失敗，已還原原值";
-      log(`自動校正失敗：10 次調整後仍未進入 ±1%（目前 ${fmtR(curMeasured)} kΩ）；已還原 ADC${group + 1}=${fmtAdc(origV)} V。`);
+      try { await sendAdcValues(orig, dev); } catch { /* 還原失敗也如實記錄 */ }
+      D(dev).adc = orig; saveDevicesConfig();
+      if (dev === activeDevice) $("autoCalState").textContent = "失敗，已還原原值";
+      logDev(dev, `自動校正失敗：10 次調整後仍未進入 ±1%（目前 ${fmtR(curMeasured)} kΩ）；已還原 ADC${group + 1}=${fmtAdc(origV)} V。`);
     }
   } catch (e) {
     // 失敗時留最佳值（若有進步），否則還原原值
     const keepBest = bestV !== origV && bestErr < origErr;
     const restoreVs = keepBest ? bestVs : orig;
-    try { await sendAdcValues(restoreVs); } catch { /* 還原失敗也如實記錄 */ }
-    S.adc = restoreVs;
+    try { await sendAdcValues(restoreVs, dev); } catch { /* 還原失敗也如實記錄 */ }
+    D(dev).adc = restoreVs; saveDevicesConfig();
     if (keepBest) {
-      $("autoCalState").textContent = `未達目標，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
-      log(`自動校正失敗：${e.message}；已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
+      if (dev === activeDevice) $("autoCalState").textContent = `未達目標，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
+      logDev(dev, `自動校正失敗：${e.message}；已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
     } else {
-      $("autoCalState").textContent = "失敗，已還原原值";
-      log(`自動校正失敗：${e.message}；已還原 ADC${group + 1}=${fmtAdc(origV)} V。`);
+      if (dev === activeDevice) $("autoCalState").textContent = "失敗，已還原原值";
+      logDev(dev, `自動校正失敗：${e.message}；已還原 ADC${group + 1}=${fmtAdc(origV)} V。`);
     }
   } finally {
     autoCalRunning = false;
+    autoCalDevice = null;
     $("btnAutoCal").disabled = false;
+    if (dev === activeDevice) { updateCalIndicators(); updateWorkflowUI(); }
   }
 }
 
@@ -1980,6 +2736,7 @@ function buildReportPayload() {
     version: APP_VERSION,
     url: location.href,
     channels: S.channels.join(","),
+    devices: sortedDevices().map((d) => `${d.id}:${d.name}:${D(d).channels.length}ch:${D(d).connected ? "on" : "off"}`).join(";"),
     instrument: S.instrument,
     mode: S.mode,
     userAgent: navigator.userAgent,
@@ -2021,7 +2778,7 @@ function bindEvents() {
   $("btnConnect").onclick = connectSerial;
   const rb = $("btnReport");
   if (rb) rb.onclick = reportIssue;
-  $("btnDisconnect").onclick = async () => { await disconnectSerial(); await forgetDevice(); };
+  $("btnDisconnect").onclick = async () => { await disconnectSerial(activeDevice); await forgetDevice(activeDevice); };
 
   $("instSel").onchange = (e) => setInstrument(e.target.value);
 
@@ -2070,17 +2827,19 @@ function bindEvents() {
   // 實體拔線時進自動重連（不斷場次、不重置記錄）；重插出現新埠時立刻重試
   if ("serial" in navigator && navigator.serial.addEventListener) {
     navigator.serial.addEventListener("disconnect", (e) => {
-      // 只認目前正在用的埠：舊埠物件的遲到事件不得殺掉已接回的好連線
-      if (S.connected && e.target === S.port) handleUnexpectedDisconnect();
+      // 逐板認埠：只斷該埠所屬板，其他板與量測倒數不受影響
+      const dev = devices.find((d) => D(d).connected && D(d).port === e.target);
+      if (dev) handleUnexpectedDisconnect(dev);
     });
     navigator.serial.addEventListener("connect", () => {
-      if (S.reconnecting) tryAutoReconnect();
+      for (const dev of devices) if (D(dev).reconnecting) tryAutoReconnect(dev);
     });
   }
 
   // 自動分段存檔：每 5 秒檢查一次是否到段
   setInterval(() => {
-    if (S.segMs > 0 && S.connected && S.hasData && S.csvRows.length &&
+    if (S.segMs > 0 && anyConnected() && anyHasData() &&
+        (allDevicesForExport().some((d) => D(d).csvRows.length) || mergedSeg.rows.length) &&
         performance.now() - S.segStart >= S.segMs) {
       flushSegment();
     }
@@ -2093,7 +2852,8 @@ function bindEvents() {
     }
     try {
       S.dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
-      S.segFileHandle = null; // 換資料夾 → 下一場量測建新檔
+      for (const d of allDevicesForExport()) { D(d).segFileHandle = null; D(d).segLabelRow = null; }
+      S.mergedSegFileHandle = null; S.mergedSegLabelRow = null; S.segBaseStamp = null;
       $("dirName").textContent = S.dirHandle.name;
       log(`儲存資料夾：${S.dirHandle.name}（此分頁開啟期間有效）。`);
     } catch (e) {
@@ -2113,6 +2873,7 @@ function bindEvents() {
 
   $("intervalInput").onchange = (e) => {
     S.interval = Math.max(1, parseInt(e.target.value, 10) || 1);
+    if (typeof mainChart !== "undefined" && mainChart) mainChart.gapSec = S.interval * 3 + 2;
     saveSettings();
   };
   $("baudSel").onchange = saveSettings;
@@ -2133,6 +2894,7 @@ function bindEvents() {
     $("chartTitle").textContent = isSens ? `即時監控圖 — 靈敏度 (${S.sensRatio})` : "即時監控圖 — 電阻 (kΩ)";
     $("btnSensRatio").style.visibility = isSens ? "visible" : "hidden";
     rebuildMainChart();
+    saveDevicesConfig();
     log(`切換為${isSens ? "靈敏度" : "電阻"}模式。`);
   };
 
@@ -2141,6 +2903,7 @@ function bindEvents() {
     $("btnSensRatio").textContent = S.sensRatio;
     $("chartTitle").textContent = `即時監控圖 — 靈敏度 (${S.sensRatio})`;
     rebuildMainChart();
+    saveDevicesConfig();
     log(`靈敏度切換為 ${S.sensRatio}。`);
   };
 
@@ -2152,35 +2915,48 @@ function bindEvents() {
   };
 
   $("btnR0").onclick = () => {
-    if (!S.hasData || !S.timeBuf.length) { log("尚無資料，無法設置 Rair。"); return; }
-    for (const ch of S.channels) {
-      const b = S.dataBuf[ch];
-      if (b.length) S.r0[ch] = b[b.length - 1];
-    }
-    // 圖與 CSV 一致：既有點維持舊基準、不重算，之後的新資料才用新 R0
-    log("設置 Rair 成功（以目前最新值為基準）。");
+    // 手動設置只作用於目前分頁板；量測模式自動設置才逐板全部（setRairAll）
+    if (!setRairLoaded()) { log("尚無資料，無法設置 Rair。"); return; }
+    activeDevice.rairStale = false;
+    renderTabs();
+    logDev(activeDevice, "設置 Rair 成功（以目前最新值為基準）。");
   };
 
   $("btnRecToggle").onclick = async () => {
     if (S.recording) { stopRecording(true); return; }
     // 上次停止時取消儲存、資料仍保留：先重試儲存，存好再開始新記錄
-    if (S.recResRows.length) {
+    if (allDevicesForExport().some((d) => D(d).recResRows.length)) {
       const saved = await saveRecordedRows();
       if (!saved) { log("尚有未儲存的記錄資料，請先完成儲存再開始新記錄。"); return; }
-      S.recResRows = []; S.recSensRows = []; S.recSensRowsInv = [];
+      for (const d of allDevicesForExport()) {
+        const st = D(d); st.recResRows = []; st.recSensRows = []; st.recSensRowsInv = [];
+      }
+      mergedRec = null; archivedDevices = [];
     }
-    if (!S.hasData) { log("尚未收到通道資料，無法開始記錄。"); return; }
-    S.recording = true; S.recResRows = []; S.recSensRows = []; S.recSensRowsInv = [];
+    if (!anyHasData()) { log("尚未收到通道資料，無法開始記錄。"); return; }
+    S.recording = true;
+    for (const d of devices) {
+      const st = D(d); st.recResRows = []; st.recSensRows = []; st.recSensRowsInv = [];
+    }
+    startMergedRec();
     updateRecUI();
-    log("開始手動記錄。");
+    log(devices.length > 1 ? "開始手動記錄（全部板同步，存檔輸出各板原始＋合併 CSV）。" : "開始手動記錄。");
   };
 
   window.__omxMeasure = {
-    set(gas, conc) { S.measureGas = gas; S.measureConc = conc; },
-    clear() { S.measureGas = null; S.measureConc = null; },
+    set(gas, conc) {
+      S.measureGas = gas; S.measureConc = conc; // 共用一份，濃度欄同步各板與合併檔
+      mergedSeg.measureGas = gas;
+      if (mergedRec) mergedRec.measureGas = gas;
+    },
+    clear() {
+      S.measureGas = null; S.measureConc = null;
+      mergedSeg.measureGas = null;
+      if (mergedRec) mergedRec.measureGas = null;
+    },
     async startRecord() { if (!S.recording) await $("btnRecToggle").onclick(); return S.recording; },
     stopRecord() { if (S.recording) stopRecording(true); },
-    setRair() { $("btnR0").onclick(); },
+    setRair() { setRairAll(); }, // 背景結束逐板設置，斷線板跳過標 Rair!
   };
   // M2：碼表改以 performance.now() 時間戳計時，不再數 setInterval tick，
   // 背景分頁計時器被節流也不會落後——回來時由時間戳直接算出正確秒數。
@@ -2196,7 +2972,7 @@ function bindEvents() {
   };
   const startTimer = (withR0) => {
     S.timerRunning = true; S.timerStartMs = performance.now();
-    if (withR0 && S.instrument === "esp32") captureR0FromHistory(); // 計時開始，設置Rair：取 5 秒前的即時值當 R0
+    if (withR0 && S.instrument === "esp32") captureR0All(); // 計時共用：逐板取 5 秒前即時值當 R0
     syncTimerBtn();
   };
   $("btnTimerToggle").onclick = () => {
@@ -2240,8 +3016,11 @@ function bindEvents() {
   // 只在資料夾模式才寫出（無聲寫入）。下載模式仍靠分段計時與關頁下載。
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      if (S.recording && S.csvRows.length && S.dirHandle) flushSegment().catch(() => {});
-    } else if (S.connected) {
+      if (S.recording && S.dirHandle &&
+          (allDevicesForExport().some((d) => D(d).csvRows.length) || mergedSeg.rows.length)) {
+        flushSegment().catch(() => {});
+      }
+    } else if (anyConnected()) {
       requestWakeLock();
     }
   });
@@ -2251,15 +3030,31 @@ function bindEvents() {
     if (S.instrument === "keithley" && S.connected && S.k.outputOn) {
       try { writeLine(":OUTP OFF\n").catch(() => {}); } catch {}
     }
-    if (S.recording && S.recResRows.length) {
-      downloadCSV(`gas_resistance_${stamp()}.csv`, S.recResRows);
+    if (S.recording) {
+      for (const f of recordedFiles()) downloadText(f.name, f.text);
     }
     // M6：記錄中或仍有未寫出的分段資料時，跳出離開確認，避免整段資料靜默遺失。
-    // 下載嘗試仍保留（見上方），警告只是多一道防線。
-    if (S.recording || S.csvRows.length || S.prevDownloadRows.length || S.recResRows.length) {
+    const anyRows = allDevicesForExport().some((d) => {
+      const st = D(d);
+      return st.csvRows.length || st.prevDownloadRows.length || st.recResRows.length;
+    }) || mergedSeg.rows.length;
+    if (S.recording || anyRows) {
       e.preventDefault();
       e.returnValue = "";
     }
+  });
+
+  // Ctrl+1…9 切分頁（量測模式空白鍵／Enter 不受影響）
+  document.addEventListener("keydown", (e) => {
+    if (!e.ctrlKey || e.altKey || e.metaKey) return;
+    const m = /^Digit([1-9])$/.exec(e.code || "");
+    if (!m) return;
+    const dev = sortedDevices()[Number(m[1]) - 1];
+    if (dev) { e.preventDefault(); switchDevice(dev); }
+  });
+  document.addEventListener("click", (e) => {
+    const menu = $("deviceMenu");
+    if (menu && !menu.hidden && !menu.contains(e.target)) closeDeviceMenu();
   });
 }
 
@@ -2288,10 +3083,11 @@ const SENSOR_DEFAULTS = { A: "CO", B: "NO2", C: "H2S", D: "", E: "CH4", F: "EtOH
 const SUB_DIGITS = { "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉" };
 const SUB_TO_DIGIT = Object.fromEntries(Object.entries(SUB_DIGITS).map(([d,sub])=>[sub,d]));
 function sensorSub(s) { return String(s).replace(/[₀-₉]/g, c => SUB_TO_DIGIT[c] || c); }
-function sensorTags() {
+function sensorTags(dev) {
+  const src = dev ? D(dev).sensorTags : S.sensorTags;
   const t = {};
   for (const ch of SENSOR_CHS) {
-    const v = S.sensorTags && S.sensorTags[ch];
+    const v = src && src[ch];
     t[ch] = typeof v === "string" ? sensorSub(v) : (SENSOR_DEFAULTS[ch] || "");
   }
   return t;
@@ -2314,14 +3110,16 @@ function renderSensorBox() {
     inp.addEventListener("input", () => {
       S.sensorTags[inp.dataset.sensorCh] = inp.value;
       inp.closest(".sensor-tag").classList.toggle("empty", !inp.value.trim());
-      saveSettings();
+      saveSettings(); saveDevicesConfig();
     });
     inp.addEventListener("blur", () => {
       const v = sensorSub(inp.value.trim());
       inp.value = v;
       S.sensorTags[inp.dataset.sensorCh] = v;
       inp.closest(".sensor-tag").classList.toggle("empty", !v);
-      saveSettings();
+      saveSettings(); saveDevicesConfig();
+      mergedSeg.updateLabels(activeDevice.id, sensorTags(activeDevice));
+      if (mergedRec) mergedRec.updateLabels(activeDevice.id, sensorTags(activeDevice));
       refreshSegLabelRow(); // 標籤改過，分段檔首列跟著更新
     });
     inp.addEventListener("keydown", e => { if (e.key === "Enter") inp.blur(); });
@@ -2331,7 +3129,9 @@ function renderSensorBox() {
     btn._bound = true;
     btn.onclick = () => {
       S.sensorTags = { ...SENSOR_DEFAULTS };
-      saveSettings();
+      saveSettings(); saveDevicesConfig();
+      mergedSeg.updateLabels(activeDevice.id, sensorTags(activeDevice));
+      if (mergedRec) mergedRec.updateLabels(activeDevice.id, sensorTags(activeDevice));
       renderSensorBox();
       refreshSegLabelRow(); // 標籤還原，分段檔首列跟著更新
     };
@@ -2343,13 +3143,18 @@ function saveSettings() {
   const c = store.load();
   c.baud = $("baudSel").value;
   c["baud_" + S.instrument] = $("baudSel").value;
-  c.interval = S.interval; c.adc = S.adc; c.rl = S.rl; c.rules = S.rules; c.sensorTags = S.sensorTags;
+  c.interval = S.interval; c.rules = S.rules;
+  // 舊單台欄位只由板1寫入（降版相容）；多裝置設定存 omx.devices
+  if (!activeDevice || activeDevice.id === 1) {
+    c.adc = S.adc; c.rl = S.rl; c.sensorTags = S.sensorTags;
+  }
   c.segMs = S.segMs; c.instrument = S.instrument; c.kVolt = S.k.vSet; c.kComp = S.k.comp;
   c.legendMode = S.legendMode;
   c.kLink = $("connModeSel").value; c.gpibAddr = $("gpibAddr").value;
   c["gpibAddr_" + S.instrument] = $("gpibAddr").value;
   c.aFunc = S.a.func; c.aRange = S.a.range; c.aNplc = S.a.nplc;
   store.save(c);
+  saveDevicesConfig();
 }
 function loadSettings() {
   const c = store.load();
@@ -2444,9 +3249,11 @@ function initTheme() {
 /* ---------------- 啟動 ---------------- */
 initCharts();
 loadSettings();
+initDevices(); // 多裝置：舊單台設定遷移為板1，或還原 omx.devices 分頁
 initTheme();
 bindEvents();
 applyLegendMode();
+syncDeviceUI();
 drawTimer();
 if (!("serial" in navigator)) {
   log("提醒：此瀏覽器不支援 Web Serial API，請使用 Chrome / Edge 開啟本頁。");
