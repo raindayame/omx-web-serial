@@ -17,11 +17,10 @@
 <div class="layout">
   <div class="layout">
   <aside class="sidebar sidebar-left">
-<section class="card">
-      <div class="ch-head">
-        <h2>連線</h2>
+<section class="card" id="deviceCard">
+      <div id="deviceTabs" class="device-tabs" role="tablist" aria-label="裝置"></div>
+        <div id="connControls" hidden>
         <div class="conn-status glass" id="connStatus"><span class="dot"></span><span id="connText">未連線</span></div>
-      </div>
       <div class="row" hidden>
         <label>儀器</label>
         <select id="instSel">
@@ -55,6 +54,7 @@
         <button id="btnConnect" class="primary">連接 COM</button>
         <button id="btnDisconnect" disabled>斷開並換裝置</button>
       </div>
+          </div>
     </section>
 
 <section class="card" id="sensorCard">
@@ -94,7 +94,6 @@
   </aside>
 
 <main class="main">
-    <div id="deviceTabs" class="device-tabs" role="tablist" aria-label="裝置"></div>
     <div id="deviceMenu" class="device-menu" hidden></div>
     <section class="card chart-card">
       <div class="chart-head">

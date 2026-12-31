@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261230-multi">
+<link rel="stylesheet" href="styles.css?v=20261231-tabs">
 </head>
 <body>
 <div class="theme-switch" role="group" aria-label="外觀模式">
@@ -20,12 +20,11 @@
 <div class="layout">
   <div class="layout">
   <aside class="sidebar sidebar-left">
-<section class="card">
-      <div class="ch-head">
-        <h2>連線</h2>
+<section class="card" id="deviceCard">
+      <div id="deviceTabs" class="device-tabs" role="tablist" aria-label="裝置"></div>
+        <div id="connControls" hidden>
         <div class="conn-status glass" id="connStatus"><span class="dot"></span><span id="connText">未連線</span></div>
-      </div>
-      <div class="row">
+<div class="row">
         <label>儀器</label>
         <select id="instSel">
           <option value="esp32" selected>ESP32</option>
@@ -60,6 +59,7 @@
         <button id="btnConnect" class="primary">連接 COM</button>
         <button id="btnDisconnect" disabled>斷開並換裝置</button>
       </div>
+          </div>
     </section>
 
 <section class="card" id="sensorCard">
@@ -99,7 +99,6 @@
   </aside>
 
 <main class="main">
-    <div id="deviceTabs" class="device-tabs" role="tablist" aria-label="裝置"></div>
     <div id="deviceMenu" class="device-menu" hidden></div>
     <section class="card chart-card">
       <div class="chart-head">
@@ -307,7 +306,7 @@
 
 <script src="chart.js?v=20261230-multi"></script>
 <script src="multi-core.js?v=20261231-response"></script>
-<script src="app.js?v=20261231-response"></script>
+<script src="app.js?v=20261231-tabs"></script>
 <script src="measure.js?v=20261224c"></script>
 </body>
 </html>

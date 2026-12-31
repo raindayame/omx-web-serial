@@ -9,7 +9,7 @@
  */
 "use strict";
 
-const APP_VERSION = "1.1.1-desktop-response"; // 桌面版多裝置；回報 payload 帶的版本，改版時更新
+const APP_VERSION = "1.1.2-desktop-tabs"; // 桌面版多裝置；回報 payload 帶的版本，改版時更新
 
 const $ = (id) => document.getElementById(id);
 
@@ -370,8 +370,7 @@ function renderTabs() {
       `<span class="device-name"></span><span class="device-meta">${chN}ch</span>` +
       (dev.rairStale ? `<span class="device-rair">Rair!</span>` : "");
     btn.querySelector(".device-name").textContent = displayName(dev);
-    btn.title = dev.comName && displayName(dev) !== dev.comName
-      ? `${displayName(dev)} (${dev.comName})` : displayName(dev);
+    btn.title = `${displayName(dev)}${dev.comName && displayName(dev) !== dev.comName ? ` (${dev.comName})` : ""} · ${st.connected ? "已連線" : (st.reconnecting || dev.connecting ? "重連中…" : "未連線")}（右鍵：連線設定）`;
     btn.onclick = () => switchDevice(dev);
     btn.ondblclick = (e) => { e.preventDefault(); renameDevice(dev); };
     btn.oncontextmenu = (e) => { e.preventDefault(); showDeviceMenu(dev, e.clientX, e.clientY); };
@@ -425,21 +424,116 @@ function showDeviceMenu(dev, x, y) {
   const m = $("deviceMenu");
   if (!m) return;
   m.innerHTML = "";
-  const item = (label, fn) => {
+  const st = D(dev);
+  const item = (label, fn, keepOpen = false) => {
     const b = document.createElement("button");
     b.type = "button"; b.textContent = label;
-    b.onclick = () => { closeDeviceMenu(); fn(); };
+    b.onclick = keepOpen
+      ? (e) => { e.stopPropagation(); fn(b); }
+      : () => { closeDeviceMenu(); fn(); };
     m.appendChild(b);
+    return b;
   };
+  const head = (label) => {
+    const d = document.createElement("div");
+    d.className = "device-menu-head"; d.textContent = label;
+    m.appendChild(d);
+  };
+  const status = st.connected ? "已連線" : (st.reconnecting || dev.connecting ? "重連中…" : "未連線");
+  head(`${displayName(dev)} · ${status}`);
+  if (!st.connected && !st.reconnecting && !dev.connecting) {
+    item($("btnConnect").textContent || "連接 COM", () => {
+      if (switchDevice(dev)) connectSerial();
+    });
+  }
+  if (st.connected || st.reconnecting) {
+    item("斷開連線", () => disconnectSerial(dev));
+    item("斷開並換裝置", async () => { await disconnectSerial(dev); await forgetDevice(dev); });
+  }
+  const isScpi = S.instrument !== "esp32";
+  const gpib = isScpi && $("connModeSel").value === "gpib";
+  if (!gpib) {
+    head("鮑率");
+    const baudBtns = [];
+    for (const b of BAUDS[S.instrument]) {
+      baudBtns.push([b, item(`${$("baudSel").value === b ? "✓ " : "　"}${b}`, () => {
+        $("baudSel").value = b; saveSettings();
+        for (const [v, btn] of baudBtns) btn.textContent = `${v === b ? "✓ " : "　"}${v}`;
+        log(`鮑率設為 ${b}（下次連接生效）。`);
+      }, true)]);
+    }
+  }
+  head("平均秒數");
+  {
+    const row = document.createElement("div");
+    row.className = "device-menu-avg";
+    const applyAvg = (v) => {
+      S.interval = Math.max(1, Math.min(3600, Math.round(v) || 1));
+      $("intervalInput").value = S.interval;
+      if (typeof mainChart !== "undefined" && mainChart) mainChart.gapSec = S.interval * 3 + 2;
+      saveSettings();
+      renderAvg();
+    };
+    const renderAvg = () => {
+      row.innerHTML = "";
+      for (const p of [1, 2, 5, 10]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "avg-preset" + (S.interval === p ? " on" : "");
+        b.textContent = `${S.interval === p ? "✓ " : ""}${p} 秒`;
+        b.onclick = () => applyAvg(p);
+        row.appendChild(b);
+      }
+      const step = document.createElement("div");
+      step.className = "avg-step";
+      const minus = document.createElement("button");
+      minus.type = "button"; minus.textContent = "−"; minus.title = "減少 1 秒";
+      minus.onclick = () => applyAvg(S.interval - 1);
+      const val = document.createElement("span");
+      val.className = "avg-val"; val.textContent = `${S.interval} 秒`;
+      const plus = document.createElement("button");
+      plus.type = "button"; plus.textContent = "＋"; plus.title = "增加 1 秒";
+      plus.onclick = () => applyAvg(S.interval + 1);
+      step.append(minus, val, plus);
+      row.appendChild(step);
+    };
+    renderAvg();
+    row.addEventListener("click", (e) => e.stopPropagation());
+    m.appendChild(row);
+  }
+  head("儀器");
+  for (const [mode, label] of [["esp32", "ESP32"], ["keithley", "Keithley 2400"], ["agilent", "Agilent 34401A"]]) {
+    item(`${S.instrument === mode ? "✓ " : "　"}${label}`, () => {
+      $("instSel").value = mode; setInstrument(mode);
+      showDeviceMenu(dev, m.offsetLeft, m.offsetTop);
+    }, true);
+  }
+  if (isScpi) {
+    head("連接方式");
+    for (const [mode, label] of [["serial", "RS-232 直連"], ["gpib", "GPIB 橋接"]]) {
+      item(`${$("connModeSel").value === mode ? "✓ " : "　"}${label}`, () => {
+        $("connModeSel").value = mode; updateConnModeUI(); saveSettings();
+        showDeviceMenu(dev, m.offsetLeft, m.offsetTop);
+      }, true);
+    }
+    if (gpib) {
+      item(`GPIB 位址：${$("gpibAddr").value}…`, () => {
+        const v = prompt("GPIB 位址", $("gpibAddr").value);
+        if (v === null || !v.trim()) return;
+        $("gpibAddr").value = v.trim(); saveSettings();
+      });
+      item("啟動橋接", () => $("btnGpibLaunch").click());
+    }
+  }
+  head("裝置");
   item("改名", () => renameDevice(dev));
-  item("斷開連線", () => disconnectSerial(dev));
   for (const other of sortedDevices()) {
     if (other !== dev) item(`與${displayName(other)}對調板號`, () => swapDeviceIds(dev, other));
   }
   item("移除此板", () => removeDevice(dev));
   m.hidden = false;
-  m.style.left = `${Math.min(x, window.innerWidth - 180)}px`;
-  m.style.top = `${Math.min(y, window.innerHeight - 220)}px`;
+  m.style.left = `${Math.max(4, Math.min(x, window.innerWidth - m.offsetWidth - 4))}px`;
+  m.style.top = `${Math.max(4, Math.min(y, window.innerHeight - m.offsetHeight - 4))}px`;
 }
 /* 對調板號：只交換 id／板名／設定（標籤、RL、ADC、R/R0），連線與
  * 已收數據留在原物理板；之後把新設定送回該板。紀錄中或已有合併列
@@ -3262,7 +3356,10 @@ function bindEvents() {
   });
   document.addEventListener("click", (e) => {
     const menu = $("deviceMenu");
-    if (menu && !menu.hidden && !menu.contains(e.target)) closeDeviceMenu();
+    if (menu && !menu.hidden && !e.composedPath().includes(menu)) closeDeviceMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDeviceMenu();
   });
 }
 
@@ -3469,5 +3566,5 @@ if (!("serial" in navigator)) {
 } else {
   const instName = S.instrument === "keithley" ? "Keithley 2400"
     : S.instrument === "agilent" ? "Agilent 34401A" : "ESP32";
-  log(`就緒。目前儀器為 ${instName}，按下「${$("btnConnect").textContent}」即可開始量測。`);
+  log(`就緒。目前儀器為 ${instName}，按分頁列「＋」新增裝置，或在分頁上按右鍵連接。`);
 }

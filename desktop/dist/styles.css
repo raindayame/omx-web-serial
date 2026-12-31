@@ -254,8 +254,25 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .device-tab.on .device-rair { color: #fde68a; }
 .device-add { font-weight: 700; }
 .device-menu { position: fixed; z-index: 1200; display: flex; flex-direction: column;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  padding: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.4); min-width: 160px; }
+  background: var(--panel); border: 2px solid var(--accent); border-radius: 10px;
+  padding: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.4), 0 0 0 1px var(--accent); min-width: 160px;
+  max-height: calc(100vh - 8px); overflow-y: auto; }
 .device-menu[hidden] { display: none !important; }
 .device-menu button { text-align: left; border: 0; box-shadow: none; background: transparent; }
 .device-menu button:hover { background: var(--panel2); }
+/* 分頁列搬入左欄連線卡位置（預覽）：窄欄改換行，不橫向捲動 */
+#deviceCard .device-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px; overflow: visible; }
+#deviceCard .device-tab { justify-content: center; min-width: 0; padding: 7px 6px; }
+.device-menu-avg { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 6px 6px; }
+.device-menu .avg-preset { flex: 1 1 0; text-align: center; padding: 5px 2px;
+  border: 1px solid var(--line); border-radius: 8px; font-size: 12px; white-space: nowrap; }
+.device-menu .avg-preset.on { background: #0369a1; border-color: #0284c7; color: #fff; }
+:root[data-theme="light"] .device-menu .avg-preset.on { background: #0284c7; }
+.avg-step { flex: 1 1 100%; display: flex; align-items: center; gap: 4px; }
+.device-menu .avg-step button { flex: 0 0 36px; text-align: center; padding: 5px 0;
+  border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
+.avg-val { flex: 1; text-align: center; font-size: 13px; font-weight: 700; }
+.device-menu-head { font-size: 11px; color: var(--muted); padding: 6px 10px 2px;
+  border-top: 1px solid var(--line); margin-top: 4px; }
+.device-menu-head:first-child { border-top: 0; margin-top: 0; font-size: 12px; }
