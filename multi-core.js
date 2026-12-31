@@ -127,25 +127,41 @@
       this.rows.push(row);
       return row;
     }
-    header() {
+    /* prefix=false：單板 Response 分頁用 A–P／TEMP／HUMD（與舊單板
+     * sensitivity CSV 表頭一致）；多板才加板號前綴 1A–1P、2A–2P。 */
+    header(prefix = true) {
       const head = ["Time(s)"];
       for (const d of this.devices) {
-        for (const ch of d.main) head.push(`${d.id}${ch}`);
-        head.push(`${d.id}TEMP`, `${d.id}HUMD`);
-        for (const ch of d.extra) head.push(`${d.id}${ch}`);
+        const p = prefix ? String(d.id) : "";
+        for (const ch of d.main) head.push(`${p}${ch}`);
+        head.push(`${p}TEMP`, `${p}HUMD`);
+        for (const ch of d.extra) head.push(`${p}${ch}`);
       }
       head.push(this.measureGas ? "濃度(ppm/c.c.)" : "Timer(s)", "DateTime");
       return head;
     }
-    labelRow() {
+    labelRowRaw() {
       const row = [""];
       for (const d of this.devices) {
-        for (const ch of d.main) row.push(csvCell(d.labels[ch] || ""));
+        for (const ch of d.main) row.push(d.labels[ch] || "");
         row.push("", "");
-        for (const ch of d.extra) row.push(csvCell(d.labels[ch] || ""));
+        for (const ch of d.extra) row.push(d.labels[ch] || "");
       }
-      row.push(csvCell(this.measureGas || ""), "");
+      row.push(this.measureGas || "", "");
       return row;
+    }
+    labelRow() { return this.labelRowRaw().map(csvCell); }
+    /* 通道欄索引（主通道＋SA/HA/SB/HB），不含 TEMP/HUMD；
+     * Response abs 公式只換算這些欄。 */
+    channelCols() {
+      const cols = [];
+      let i = 1;
+      for (const d of this.devices) {
+        for (let k = 0; k < d.main.length; k++) cols.push(i++);
+        i += 2;
+        for (let k = 0; k < d.extra.length; k++) cols.push(i++);
+      }
+      return cols;
     }
     buildText(rows) {
       const use = rows || this.rows;
@@ -241,11 +257,189 @@
     }
   }
 
+  /* ---- Response xlsx（2026-12-31 改版）----
+   * Sensitivity 不再出 CSV：一個 gas_response_*.xlsx、四分頁四公式，
+   * 每頁含全部板通道。respRec 存 R/R0、respInvRec 存 R0/R（皆為
+   * MergedRecorder，forward-fill／gap 留空與合併電阻檔一致）；
+   * abs 兩式由比值推導：abs(R-R0)/R0 = |R/R0-1|、
+   * abs(R-R0)/R = |1-R0/R|，乘 100 為 %。 */
+  const RESPONSE_SHEETS = [
+    { name: "R_R0", title: "R/R0" },
+    { name: "R0_R", title: "R0/R" },
+    { name: "abs(R-R0)_R0 (%)", title: "abs(R-R0)/R0 (%)" },
+    { name: "abs(R-R0)_R (%)", title: "abs(R-R0)/R (%)" },
+  ];
+  function absPctRows(rec, cols) {
+    return rec.rows.map((row) => row.map((v, i) => {
+      if (!cols.includes(i) || v === "" || v == null) return v;
+      const n = Number(v);
+      return Number.isFinite(n) ? (Math.abs(n - 1) * 100).toFixed(4) : v;
+    }));
+  }
+  function responseSheets(respRec, respInvRec) {
+    if (!respRec || !respRec.rows.length) return [];
+    const prefix = respRec.deviceCount() > 1;
+    const head = respRec.header(prefix);
+    const labels = respRec.labelRowRaw();
+    const data = [
+      respRec.rows,
+      respInvRec ? respInvRec.rows : [],
+      absPctRows(respRec, respRec.channelCols()),
+      respInvRec ? absPctRows(respInvRec, respInvRec.channelCols()) : [],
+    ];
+    return RESPONSE_SHEETS.map((sh, i) => ({
+      name: sh.name,
+      rows: [[sh.title], labels, head, ...data[i]],
+    }));
+  }
+
+  /* 最小 OOXML xlsx 寫入器（stored zip、inlineStr、無外部依賴，
+   * 離線桌面版可用）。sheets: [{name, rows:[[cell,...],...]}]，
+   * 數字字串寫成數值儲存格，其餘寫 inlineStr，空值略過。 */
+  const CRC_TABLE = (() => {
+    const t = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c;
+    }
+    return t;
+  })();
+  function crc32(bytes) {
+    let c = -1;
+    for (let i = 0; i < bytes.length; i++)
+      c = (c >>> 8) ^ CRC_TABLE[(c ^ bytes[i]) & 0xff];
+    return (c ^ -1) >>> 0;
+  }
+  function zipStore(files) {
+    const enc = new TextEncoder();
+    const chunks = [], central = [];
+    let offset = 0;
+    const now = new Date();
+    const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) |
+      Math.floor(now.getSeconds() / 2)) & 0xffff;
+    const dosDate = (((now.getFullYear() - 1980) << 9) |
+      ((now.getMonth() + 1) << 5) | now.getDate()) & 0xffff;
+    for (const f of files) {
+      const name = enc.encode(f.name);
+      const data = typeof f.data === "string" ? enc.encode(f.data) : f.data;
+      const crc = crc32(data);
+      const local = new DataView(new ArrayBuffer(30));
+      local.setUint32(0, 0x04034b50, true);
+      local.setUint16(4, 20, true);
+      local.setUint16(6, 0x800, true); // UTF-8 檔名
+      local.setUint16(8, 0, true); // stored
+      local.setUint16(10, dosTime, true);
+      local.setUint16(12, dosDate, true);
+      local.setUint32(14, crc, true);
+      local.setUint32(18, data.length, true);
+      local.setUint32(22, data.length, true);
+      local.setUint16(26, name.length, true);
+      chunks.push(new Uint8Array(local.buffer), name, data);
+      const cen = new DataView(new ArrayBuffer(46));
+      cen.setUint32(0, 0x02014b50, true);
+      cen.setUint16(4, 20, true);
+      cen.setUint16(6, 20, true);
+      cen.setUint16(8, 0x800, true);
+      cen.setUint16(10, 0, true);
+      cen.setUint16(12, dosTime, true);
+      cen.setUint16(14, dosDate, true);
+      cen.setUint32(16, crc, true);
+      cen.setUint32(20, data.length, true);
+      cen.setUint32(24, data.length, true);
+      cen.setUint16(28, name.length, true);
+      cen.setUint32(42, offset, true);
+      central.push(new Uint8Array(cen.buffer), name);
+      offset += 30 + name.length + data.length;
+    }
+    const cenSize = central.reduce((n, c) => n + c.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, files.length, true);
+    end.setUint16(10, files.length, true);
+    end.setUint32(12, cenSize, true);
+    end.setUint32(16, offset, true);
+    const out = new Uint8Array(offset + cenSize + 22);
+    let p = 0;
+    for (const c of [...chunks, ...central, new Uint8Array(end.buffer)]) {
+      out.set(c, p); p += c.length;
+    }
+    return out;
+  }
+  function xmlEsc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function colName(i) {
+    let s = "";
+    for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26))
+      s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+    return s;
+  }
+  function sheetXml(rows) {
+    const body = rows.map((row, r) => {
+      const cells = [];
+      row.forEach((v, c) => {
+        if (v === "" || v == null) return;
+        const ref = colName(c) + (r + 1);
+        const num = typeof v === "number" ? v
+          : (/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(String(v).trim())
+            ? Number(v) : null);
+        if (num !== null && Number.isFinite(num))
+          cells.push(`<c r="${ref}"><v>${num}</v></c>`);
+        else
+          cells.push(`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`);
+      });
+      return `<row r="${r + 1}">${cells.join("")}</row>`;
+    }).join("");
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+      `<sheetData>${body}</sheetData></worksheet>`;
+  }
+  function buildXlsx(sheets) {
+    const overrides = sheets.map((_, i) =>
+      `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("");
+    const wbSheets = sheets.map((sh, i) =>
+      `<sheet name="${xmlEsc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("");
+    const wbRels = sheets.map((_, i) =>
+      `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("");
+    return zipStore([
+      { name: "[Content_Types].xml", data:
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Default Extension="xml" ContentType="application/xml"/>` +
+        `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+        overrides + `</Types>` },
+      { name: "_rels/.rels", data:
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+        `</Relationships>` },
+      { name: "xl/workbook.xml", data:
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
+        `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<sheets>${wbSheets}</sheets></workbook>` },
+      { name: "xl/_rels/workbook.xml.rels", data:
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wbRels}</Relationships>` },
+      ...sheets.map((sh, i) => ({
+        name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(sh.rows),
+      })),
+    ]);
+  }
+  function buildResponseXlsx(respRec, respInvRec) {
+    const sheets = responseSheets(respRec, respInvRec);
+    return sheets.length ? buildXlsx(sheets) : null;
+  }
+
   /* 檔名：單台不加後綴（與現行一致），多台各板 _boardN、合併 _merged。 */
   function boardSuffix(multi, id) { return multi ? `_board${id}` : ""; }
 
   return {
     EXTRA_CHS, csvCell, IdAllocator, splitChannels, MergedRecorder,
     migrateDevicesConfig, fmtAdc, CommandRouter, boardSuffix,
+    RESPONSE_SHEETS, responseSheets, buildXlsx, buildResponseXlsx,
   };
 });

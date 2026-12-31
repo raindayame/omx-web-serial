@@ -9,7 +9,7 @@
  */
 "use strict";
 
-const APP_VERSION = "2026-12-30-multi"; // 回報 payload 帶的版本，改版時更新
+const APP_VERSION = "2026-12-31-response"; // 回報 payload 帶的版本，改版時更新
 
 const $ = (id) => document.getElementById(id);
 
@@ -127,6 +127,9 @@ let idAlloc = new OMXMulti.IdAllocator(2);
 const claimedPorts = new Set(); // 已被某板開啟/開啟中的 port，防兩板搶同一 port
 let mergedSeg = new OMXMulti.MergedRecorder(); // 分段合併緩衝（版面跨段保留）
 let mergedRec = null;       // 紀錄合併緩衝（開始記錄時建立，存檔後清除）
+let mergedResp = null;      // Response R/R0 合併緩衝（xlsx 分頁用）
+let mergedRespInv = null;   // Response R0/R 合併緩衝
+function respRecorders() { return [mergedResp, mergedRespInv].filter(Boolean); }
 let autoCalDevice = null;   // 自動校正釘住的板（切分頁不中斷、不串板）
 
 function freshChartState(hidden) {
@@ -435,9 +438,11 @@ async function swapDeviceIds(a, b) {
    * 不留合併檔與分頁 id 不一致。只有一板有資料時 core 會改名該區塊。 */
   const segOk = mergedSeg.swapDeviceIds(a.id, b.id);
   const recOk = mergedRec ? mergedRec.swapDeviceIds(a.id, b.id) : true;
-  if (!segOk || !recOk) {
+  const respOk = respRecorders().map((r) => r.swapDeviceIds(a.id, b.id));
+  if (!segOk || !recOk || respOk.includes(false)) {
     if (segOk) mergedSeg.swapDeviceIds(a.id, b.id); // 對調是自逆操作，回滾
     if (recOk && mergedRec) mergedRec.swapDeviceIds(a.id, b.id);
+    respRecorders().forEach((r, i) => { if (respOk[i]) r.swapDeviceIds(a.id, b.id); });
     log("兩板通道數不同，無法對調板號。");
     return;
   }
@@ -458,6 +463,10 @@ async function swapDeviceIds(a, b) {
   if (mergedRec) {
     mergedRec.updateLabels(a.id, sensorTags(a));
     mergedRec.updateLabels(b.id, sensorTags(b));
+  }
+  for (const r of respRecorders()) {
+    r.updateLabels(a.id, sensorTags(a));
+    r.updateLabels(b.id, sensorTags(b));
   }
   saveDevicesConfig();
   syncDeviceUI(); renderTabs();
@@ -596,6 +605,7 @@ function markGap(dev, gap) {
   dev.gap = !!gap;
   mergedSeg.setGap(dev.id, gap);
   if (mergedRec) mergedRec.setGap(dev.id, gap);
+  for (const r of respRecorders()) r.setGap(dev.id, gap);
 }
 function ensureMergedDevice(dev) {
   const st = D(dev);
@@ -603,8 +613,9 @@ function ensureMergedDevice(dev) {
   const meta = { id: dev.id, channels: st.channels, labels: sensorTags(dev) };
   mergedSeg.addDevice(meta);
   if (mergedRec) mergedRec.addDevice(meta);
+  for (const r of respRecorders()) r.addDevice(meta);
 }
-function mergedPush(dev, row, timerOrConc, dateTime) {
+function mergedPush(dev, row, timerOrConc, dateTime, sens, sensInv, hasSample) {
   ensureMergedDevice(dev);
   const st = D(dev);
   const values = {};
@@ -620,14 +631,35 @@ function mergedPush(dev, row, timerOrConc, dateTime) {
     mergedRec.measureGas = S.measureGas;
     mergedRec.push(dev.id, row[0], sample, timerOrConc, dateTime);
   }
+  if (S.recording && sens && (mergedResp || mergedRespInv)) {
+    const mkSample = (vals) => {
+      const values = {};
+      st.channels.forEach((ch) => {
+        values[ch] = hasSample && hasSample[ch] ? vals[ch].toFixed(4) : "";
+      });
+      return { values, temp: sample.temp, humd: sample.humd };
+    };
+    if (mergedResp) {
+      mergedResp.measureGas = S.measureGas;
+      mergedResp.push(dev.id, row[0], mkSample(sens), timerOrConc, dateTime);
+    }
+    if (mergedRespInv) {
+      mergedRespInv.measureGas = S.measureGas;
+      mergedRespInv.push(dev.id, row[0], mkSample(sensInv), timerOrConc, dateTime);
+    }
+  }
   dev.gap = false;
 }
 function startMergedRec() {
   mergedRec = new OMXMulti.MergedRecorder({ measureGas: S.measureGas });
+  mergedResp = new OMXMulti.MergedRecorder({ measureGas: S.measureGas });
+  mergedRespInv = new OMXMulti.MergedRecorder({ measureGas: S.measureGas });
   for (const dev of devices) {
     const st = D(dev);
     if (!st.hasData || !st.channels.length) continue;
     mergedRec.addDevice({ id: dev.id, channels: st.channels, labels: sensorTags(dev) });
+    mergedResp.addDevice({ id: dev.id, channels: st.channels, labels: sensorTags(dev) });
+    mergedRespInv.addDevice({ id: dev.id, channels: st.channels, labels: sensorTags(dev) });
     if (st.connected && !dev.gap) { // gap 中不 seed：不跨 gap forward-fill 舊值
       const lastRow = st.csvRows.length ? st.csvRows[st.csvRows.length - 1] : null;
       if (lastRow) {
@@ -638,6 +670,18 @@ function startMergedRec() {
           temp: lastRow[1 + st.channels.length],
           humd: lastRow[2 + st.channels.length],
         });
+        const seedResp = (buf) => {
+          const v = {};
+          st.channels.forEach((ch) => {
+            const b = buf[ch];
+            v[ch] = b && b.length ? b[b.length - 1].toFixed(4) : "";
+          });
+          return { values: v,
+            temp: lastRow[1 + st.channels.length],
+            humd: lastRow[2 + st.channels.length] };
+        };
+        mergedResp.seed(dev.id, seedResp(st.sensBuf));
+        mergedRespInv.seed(dev.id, seedResp(st.sensBufInv));
       }
     }
   }
@@ -1742,7 +1786,7 @@ function recordSample(recordSec) {
     S.recSensRows.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sens[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime]);
     S.recSensRowsInv.push([recordSec, ...S.channels.map((ch) => (hasSample[ch] ? sensInv[ch].toFixed(4) : "")), avgT.toFixed(2), avgH.toFixed(2), timerSec, dateTime]);
   }
-  mergedPush(loadedDevice, row, timerSec, dateTime); // 合併 CSV：forward-fill／gap 留空
+  mergedPush(loadedDevice, row, timerSec, dateTime, sens, sensInv, hasSample); // 合併 CSV＋Response：forward-fill／gap 留空
   // 只重繪目前分頁；背景板（suppressUI）只收數據。
   if (!S.suppressUI && loadedDevice === activeDevice) {
     updateLiveUI(avg, S.sensRatio === "R/R0" ? sens : sensInv, avgT, avgH, recordSec);
@@ -2439,7 +2483,16 @@ async function writeTextToDir(dir, filename, text) {
   await w.write(text);
   await w.close();
 }
-// 儲存已記錄的三份資料（資料夾寫入優先，否則下載）；回傳是否已處置
+function downloadBytes(filename, bytes) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([bytes], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  }));
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+// 儲存已記錄的資料（電阻 CSV＋Response xlsx）（資料夾寫入優先，否則下載）；回傳是否已處置
 // （存檔成功或已觸發下載）。使用者取消時回傳 false，資料保留不清空。
 function recordedFiles() {
   const all = allDevicesForExport().filter((d) => D(d).recResRows.length);
@@ -2449,12 +2502,13 @@ function recordedFiles() {
   for (const dev of all) {
     const suf = OMXMulti.boardSuffix(multi, dev.id);
     files.push({ name: `gas_resistance_${st}${suf}.csv`, text: buildCSVText(D(dev).recResRows, dev) });
-    files.push({ name: `gas_sensitivity_R_R0_${st}${suf}.csv`, text: buildCSVText(D(dev).recSensRows, dev) });
-    files.push({ name: `gas_sensitivity_R0_R_${st}${suf}.csv`, text: buildCSVText(D(dev).recSensRowsInv, dev) });
   }
   if (mergedRec && mergedRec.deviceCount() > 1 && mergedRec.rows.length) {
     files.push({ name: `gas_resistance_${st}_merged.csv`, text: mergedRec.buildText(mergedRec.rows) });
   }
+  // Response：一個 xlsx、四分頁四公式（R/R0、R0/R、abs 兩式），含全部板通道
+  const respBytes = OMXMulti.buildResponseXlsx(mergedResp, mergedRespInv);
+  if (respBytes) files.push({ name: `gas_response_${st}.xlsx`, bytes: respBytes });
   return files;
 }
 async function saveRecordedRows() {
@@ -2463,7 +2517,7 @@ async function saveRecordedRows() {
   const n = allDevicesForExport().reduce((sum, d) => sum + D(d).recResRows.length, 0);
   let saved = false, cancelled = false;
   const tryDir = async (dir) => {
-    for (const f of files) await writeTextToDir(dir, f.name, f.text);
+    for (const f of files) await writeTextToDir(dir, f.name, f.bytes || f.text);
     log(`記錄停止，已寫入 ${dir.name}：${files.map((f) => f.name).join("、")}（共 ${n} 筆）。`);
   };
   if ("showDirectoryPicker" in window) {
@@ -2481,7 +2535,7 @@ async function saveRecordedRows() {
     }
   }
   if (!saved && !cancelled) {
-    for (const f of files) downloadText(f.name, f.text);
+    for (const f of files) { if (f.bytes) downloadBytes(f.name, f.bytes); else downloadText(f.name, f.text); }
     log(`記錄停止，已下載 ${files.length} 個檔案（共 ${n} 筆）。`);
     saved = true;
   }
@@ -2499,7 +2553,7 @@ async function stopRecording(download = true) {
       const st = D(dev);
       st.recResRows = []; st.recSensRows = []; st.recSensRowsInv = [];
     }
-    mergedRec = null;
+    mergedRec = null; mergedResp = null; mergedRespInv = null;
     archivedDevices = [];
   } else {
     log("記錄資料仍保留，再按開始記錄會先重試儲存。");
@@ -2931,7 +2985,7 @@ function bindEvents() {
       for (const d of allDevicesForExport()) {
         const st = D(d); st.recResRows = []; st.recSensRows = []; st.recSensRowsInv = [];
       }
-      mergedRec = null; archivedDevices = [];
+      mergedRec = null; mergedResp = null; mergedRespInv = null; archivedDevices = [];
     }
     if (!anyHasData()) { log("尚未收到通道資料，無法開始記錄。"); return; }
     S.recording = true;
@@ -2940,7 +2994,7 @@ function bindEvents() {
     }
     startMergedRec();
     updateRecUI();
-    log(devices.length > 1 ? "開始手動記錄（全部板同步，存檔輸出各板原始＋合併 CSV）。" : "開始手動記錄。");
+    log(devices.length > 1 ? "開始手動記錄（全部板同步，存檔輸出各板電阻＋合併 CSV＋Response xlsx）。" : "開始手動記錄。");
   };
 
   window.__omxMeasure = {
@@ -2948,11 +3002,13 @@ function bindEvents() {
       S.measureGas = gas; S.measureConc = conc; // 共用一份，濃度欄同步各板與合併檔
       mergedSeg.measureGas = gas;
       if (mergedRec) mergedRec.measureGas = gas;
+      for (const r of respRecorders()) r.measureGas = gas;
     },
     clear() {
       S.measureGas = null; S.measureConc = null;
       mergedSeg.measureGas = null;
       if (mergedRec) mergedRec.measureGas = null;
+      for (const r of respRecorders()) r.measureGas = null;
     },
     async startRecord() { if (!S.recording) await $("btnRecToggle").onclick(); return S.recording; },
     stopRecord() { if (S.recording) stopRecording(true); },
@@ -3120,6 +3176,7 @@ function renderSensorBox() {
       saveSettings(); saveDevicesConfig();
       mergedSeg.updateLabels(activeDevice.id, sensorTags(activeDevice));
       if (mergedRec) mergedRec.updateLabels(activeDevice.id, sensorTags(activeDevice));
+      for (const r of respRecorders()) r.updateLabels(activeDevice.id, sensorTags(activeDevice));
       refreshSegLabelRow(); // 標籤改過，分段檔首列跟著更新
     });
     inp.addEventListener("keydown", e => { if (e.key === "Enter") inp.blur(); });
@@ -3132,6 +3189,7 @@ function renderSensorBox() {
       saveSettings(); saveDevicesConfig();
       mergedSeg.updateLabels(activeDevice.id, sensorTags(activeDevice));
       if (mergedRec) mergedRec.updateLabels(activeDevice.id, sensorTags(activeDevice));
+      for (const r of respRecorders()) r.updateLabels(activeDevice.id, sensorTags(activeDevice));
       renderSensorBox();
       refreshSegLabelRow(); // 標籤還原，分段檔首列跟著更新
     };
