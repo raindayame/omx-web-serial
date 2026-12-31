@@ -82,6 +82,47 @@ fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) {
     *state.settings.lock().unwrap() = settings;
 }
 
+/// One enumerated serial port, for labelling device tabs with the real
+/// COM name. Transport stays on Web Serial; this only enumerates.
+#[derive(Serialize)]
+struct SerialPortInfo {
+    name: String,
+    vid: Option<u16>,
+    pid: Option<u16>,
+    serial_number: Option<String>,
+    product: Option<String>,
+}
+
+/// List serial ports with USB VID/PID (Windows: SetupAPI via the
+/// `serialport` crate). The frontend matches these against Web Serial
+/// `port.getInfo()` VID/PID to label each tab (e.g. "COM3 · 16ch").
+/// Enumeration failure returns an empty list; the frontend then falls
+/// back to board-number labels.
+#[tauri::command]
+fn list_serial_ports() -> Vec<SerialPortInfo> {
+    match serialport::available_ports() {
+        Ok(ports) => ports
+            .into_iter()
+            .map(|p| {
+                let (vid, pid, serial_number, product) = match p.port_type {
+                    serialport::SerialPortType::UsbPort(info) => {
+                        (Some(info.vid), Some(info.pid), info.serial_number, info.product)
+                    }
+                    _ => (None, None, None, None),
+                };
+                SerialPortInfo {
+                    name: p.port_name,
+                    vid,
+                    pid,
+                    serial_number,
+                    product,
+                }
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 #[tauri::command]
 fn set_tray_status(app: AppHandle, text: String) {
     if let Some(tray) = app.tray_by_id("omx-tray") {
@@ -117,7 +158,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
-            set_tray_status
+            set_tray_status,
+            list_serial_ports
         ])
         .on_menu_event(|app, event| match event.id.as_ref() {
             "menu-open-folder" => {

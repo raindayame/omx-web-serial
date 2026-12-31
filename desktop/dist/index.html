@@ -12,6 +12,7 @@
 <body>
 <div class="theme-switch" role="group" aria-label="外觀模式">
   <button id="btnTheme" class="theme-btn" title="外觀模式：點按切換"><svg class="icon-light" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.2" y1="4.2" x2="5.6" y2="5.6"/><line x1="18.4" y1="18.4" x2="19.8" y2="19.8"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.2" y1="19.8" x2="5.6" y2="18.4"/><line x1="18.4" y1="5.6" x2="19.8" y2="4.2"/></svg><svg class="icon-dark" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><svg class="icon-system" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>
+  <button id="btnMeasureMode" class="theme-btn" title="量測模式"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg></button>
 </div>
 <div class="layout">
   <div class="layout">
@@ -93,6 +94,8 @@
   </aside>
 
 <main class="main">
+    <div id="deviceTabs" class="device-tabs" role="tablist" aria-label="裝置"></div>
+    <div id="deviceMenu" class="device-menu" hidden></div>
     <section class="card chart-card">
       <div class="chart-head">
         <h2 id="chartTitle">即時監控圖 — 電阻 (kΩ)</h2>
@@ -251,7 +254,7 @@
       </div>
     </section>
 
-<section class="card">
+<section class="card" id="ruleCard">
       <h2>通道判定規則</h2>
       <div class="row">
         <label><input type="checkbox" id="ruleResEn"> 電阻啟用</label>
@@ -271,12 +274,36 @@
       </div>
     </section>
 
+<section class="card" id="measureCard" style="display:none">
+      <h2>量測模式</h2>
+      <div class="muted" id="mmProgress">量測模式</div>
+      <div class="mm-bar"><i id="mmBar"></i></div>
+      <div id="mmSetup">
+        <div class="row"><label>氣體</label><select id="mmGas"><option>H2</option><option>NH3</option><option>NO2</option><option>Ethanol</option><option>CO</option><option>H2S</option><option>SO2</option><option>C2H4</option><option>CH4</option></select></div>
+        <div class="row"><label>濃度 ppm/c.c.</label><input id="mmConcs" value="50, 100, 150, 200, 250, 500, 800"></div>
+        <div class="row"><label>背景等待 s</label><input type="number" id="mmBg" value="10"></div>
+        <div class="row"><label>吸附時間 s</label><input type="number" id="mmGasSec" value="180"></div>
+        <div class="row"><label>脫附時間 s</label><input type="number" id="mmPurgeSec" value="180"></div>
+      </div>
+      <div class="mm-title" id="mmTitle">設置 Recipe</div>
+      <div class="mm-count" id="mmCount">--:--</div>
+      <div class="muted" id="mmNext"></div>
+      <button id="mmMain" class="mm-main">開始量測</button>
+      <div class="btn-row mm-sub">
+        <button id="mmPause">暫停</button><button id="mmRedo">重打本段</button>
+        <button id="mmPlus">+30s</button><button id="mmSkip">跳過</button><button id="mmEnd">結束</button>
+      </div>
+      <div id="mmLog"></div>
+    </section>
+
   </aside>
 </div>
 </div>
 
 <script src="chart.js"></script>
+<script src="multi-core.js"></script>
 <script src="app.js"></script>
+<script src="measure.js"></script>
 <script>
 // Report measuring state to the tray menu status line.
 setInterval(() => {

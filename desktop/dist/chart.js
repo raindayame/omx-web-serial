@@ -13,7 +13,8 @@ class LineChart {
     this.tEnd = null;                            // X 右緣：null＝跟隨即時，否則為凍結的絕對時間
     this._nowT = 0;                              // 最近一次 draw 的即時時間（供平移夾制用）
     this.padL = 56; this.padR = 76; this.padT = 12; this.padB = 26; // 右側留白放直排標籤（■ 通道 數值）
-    this.endLabels = true; // 圖例模式：true＝右側直排標籤（新版），false＝上方橫排圖例（舊版）
+    this.endLabels = true;
+    this.gapSec = 0; // >0 時超過此秒數的相鄰點不連線（斷線 gap） // 圖例模式：true＝右側直排標籤（新版），false＝上方橫排圖例（舊版）
     this.series = new Map();                     // name -> {color, values: [[t,v],...]}
     this.pageSet = null;                          // 主圖分頁：null＝全部，否則只畫集合內的通道
     this.yZoom = null;                           // 手動 Y 軸範圍 {min, max}，null＝自動
@@ -293,6 +294,8 @@ class LineChart {
       const pts = s.values.filter(([t]) => t >= tMin);
       for (let i = 1; i < pts.length; i++) {
         const [t0, v0] = pts[i - 1], [t1, v1] = pts[i];
+        // 斷線 gap：間隔過大不連線（多裝置逐板 gap 留空，gapSec 由 app 依 interval 設定）
+        if (this.gapSec && t1 - t0 > this.gapSec) continue;
         let c = s.color;
         if (colorFn) c = colorFn(name, (v0 + v1) / 2) || "#64748b";
         ctx.strokeStyle = c;
