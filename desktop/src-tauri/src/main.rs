@@ -82,6 +82,71 @@ fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) {
     *state.settings.lock().unwrap() = settings;
 }
 
+
+/// Resolve a data file inside the configured storage folder
+/// (settings.data_folder — the same folder the segment recorder writes to
+/// and the "開啟儲存資料夾" menu opens). Filename only, no path traversal.
+fn data_file_path(state: &State<AppState>, filename: &str) -> Result<std::path::PathBuf, String> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(format!("invalid filename: {filename}"));
+    }
+    let folder = state.settings.lock().unwrap().data_folder.clone();
+    if folder.is_empty() {
+        return Err("尚未設定儲存資料夾".to_string());
+    }
+    let dir = std::path::PathBuf::from(folder);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(filename))
+}
+
+#[tauri::command]
+fn append_data_file(
+    state: State<AppState>,
+    filename: String,
+    head: String,
+    body: String,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let path = data_file_path(&state, &filename)?;
+    let created = std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if created {
+        f.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(created)
+}
+
+#[tauri::command]
+fn read_data_file(state: State<AppState>, filename: String) -> Result<String, String> {
+    let path = data_file_path(&state, &filename)?;
+    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_data_file(state: State<AppState>, filename: String, text: String) -> Result<(), String> {
+    let path = data_file_path(&state, &filename)?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_data_bytes(
+    state: State<AppState>,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let path = data_file_path(&state, &filename)?;
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())
+}
+
 /// One enumerated serial port, for labelling device tabs with the real
 /// COM name. Transport stays on Web Serial; this only enumerates.
 #[derive(Serialize)]
@@ -158,6 +223,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            append_data_file,
+            read_data_file,
+            write_data_file,
+            write_data_bytes,
             set_tray_status,
             list_serial_ports
         ])
@@ -165,9 +234,12 @@ fn main() {
             "menu-open-folder" => {
                 let folder = app.state::<AppState>().settings.lock().unwrap().data_folder.clone();
                 let path = if folder.is_empty() {
+                    // 未設定儲存資料夾時 fallback 文件資料夾
                     app.path().document_dir().unwrap_or_default()
                 } else {
-                    std::path::PathBuf::from(folder)
+                    let dir = std::path::PathBuf::from(folder);
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir
                 };
                 let _ = std::process::Command::new("explorer").arg(path).spawn();
             }

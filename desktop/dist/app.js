@@ -67,9 +67,9 @@ const S = {
   awaitingReconnectVerify: false, reconnectVerifyTimer: null,
   chPage: 0, chView: "page",
   suppressUI: false, // 補點期間暫停即時重畫（三角波模擬用），平時 false
-  dirHandle: null, segMs: 0, segStart: 0, segBusy: false, segFileHandle: null,
+  dirHandle: null, nativeDir: "", segMs: 0, segStart: 0, segBusy: false, segFileHandle: null, segNativeName: null,
   segLabelRow: null, segLabelDirty: false, // 分段檔首列標籤列：已寫入的文字；改過未更新時 segLabelDirty
-  mergedSegFileHandle: null, mergedSegLabelRow: null, segBaseStamp: null, // 多裝置：合併分段檔（共用）
+  mergedSegFileHandle: null, mergedSegNativeName: null, mergedSegLabelRow: null, segBaseStamp: null, // 多裝置：合併分段檔（共用）
   startTimeShared: true,
   events: [],
   k: {
@@ -115,7 +115,7 @@ const DEV_FIELDS = [
   "accum", "tempAcc", "humdAcc", "timeBuf", "dataBuf", "sensBuf", "sensBufInv",
   "tempBuf", "humdBuf", "r0", "hasR0", "rawHist", "mode", "sensRatio",
   "csvRows", "recResRows", "recSensRows", "recSensRowsInv",
-  "prevDownloadRows", "downloadWarned", "segFileHandle", "segLabelRow",
+  "prevDownloadRows", "downloadWarned", "segFileHandle", "segNativeName", "segLabelRow",
   "segLabelDirty", "adc", "rl", "rlSent", "calDone", "lineBuf", "seq",
   "droppedLines", "lastDropWarn", "sensorTags", "chPage", "chView",
 ];
@@ -159,7 +159,7 @@ function freshDeviceState(cfg) {
     sensRatio: cfg.rairMode === "R0_R" ? "R0/R" : "R/R0",
     csvRows: [], recResRows: [], recSensRows: [], recSensRowsInv: [],
     prevDownloadRows: [], downloadWarned: false,
-    segFileHandle: null, segLabelRow: null, segLabelDirty: false,
+    segFileHandle: null, segNativeName: null, segLabelRow: null, segLabelDirty: false,
     adc: normalizeAdc(cfg.adc), rl: Number.isFinite(cfg.rl) && cfg.rl > 0 ? Math.round(cfg.rl) : 47000,
     rlSent: null, calDone: [], lineBuf: "", seq: {}, droppedLines: 0, lastDropWarn: 0,
     sensorTags: cfg.labels && typeof cfg.labels === "object" ? { ...cfg.labels } : {},
@@ -2329,7 +2329,7 @@ async function resetSession(dev) {
     timeBuf: [], dataBuf: {}, sensBuf: {}, sensBufInv: {}, tempBuf: [], humdBuf: [],
     r0: {}, hasR0: false, rawHist: {}, csvRows: [], prevDownloadRows: [], lineBuf: "",
     seq: {}, droppedLines: 0, lastDropWarn: 0,
-    segFileHandle: null, segLabelRow: null, segLabelDirty: false, calDone: [],
+    segFileHandle: null, segNativeName: null, segLabelRow: null, segLabelDirty: false, calDone: [],
   });
   cur._chart = freshChartState();
   if (!othersHaveData) S.segStart = performance.now();
@@ -2485,6 +2485,29 @@ async function appendRowsToFile(handle, labelRow, header, rows) {
   await w.close();
   return f.size === 0;
 }
+
+/* 桌面版原生儲存資料夾：與設定「預設儲存資料夾」及選單「開啟儲存資料夾」
+ * 共用 settings.json 的 data_folder。網頁版無 __TAURI__，維持資料夾 handle。 */
+function tauriInvoke() {
+  return (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) || null;
+}
+async function refreshNativeDir() {
+  const invoke = tauriInvoke();
+  if (!invoke) return "";
+  try {
+    const st = await invoke("get_settings");
+    S.nativeDir = (st && st.data_folder) || "";
+  } catch { /* 讀不到設定就維持現值 */ }
+  const el = document.getElementById("dirName");
+  if (el && S.nativeDir) el.textContent = S.nativeDir;
+  return S.nativeDir;
+}
+async function appendRowsNative(filename, labelRow, header, rows) {
+  const invoke = tauriInvoke();
+  const head = labelRow ? labelRow.join(",") + "\r\n" + header.join(",") : header.join(",");
+  const body = rows.map((r) => r.join(",")).join("\r\n") + "\r\n";
+  return invoke("append_data_file", { filename, head: "\uFEFF" + head + "\r\n", body });
+}
 async function flushSegment() {
   if (S.segBusy) return;
   const all = allDevicesForExport();
@@ -2508,7 +2531,31 @@ async function flushSegment() {
   const multi = all.length > 1 || mergedSeg.deviceCount() > 1;
   const base = S.segBaseStamp || (S.segBaseStamp = stamp());
   try {
-    if (S.dirHandle) {
+    await refreshNativeDir();
+    if (S.nativeDir) {
+      for (const b of batches) {
+        const rows = [...b.prev, ...b.batch];
+        if (!rows.length) { D(b.dev).prevDownloadRows = []; continue; }
+        const st = D(b.dev);
+        if (!st.segNativeName) {
+          st.segNativeName = `omx_${base}${OMXMulti.boardSuffix(multi, b.dev.id)}.csv`;
+        }
+        const labelRow = csvLabelRow(b.dev);
+        const created = await appendRowsNative(st.segNativeName, labelRow, csvHeader(b.dev), rows);
+        if (created) st.segLabelRow = labelRow ? labelRow.join(",") : null;
+        st.prevDownloadRows = [];
+      }
+      const mergedRows = [...mergedPrev, ...mergedBatch];
+      if (mergedSeg.deviceCount() > 1 && mergedRows.length) {
+        if (!S.mergedSegNativeName) S.mergedSegNativeName = `omx_${base}_merged.csv`;
+        const labelRow = mergedSeg.labelRow();
+        const created = await appendRowsNative(
+          S.mergedSegNativeName, labelRow, mergedSeg.header(), mergedRows);
+        if (created) S.mergedSegLabelRow = labelRow.join(",");
+      }
+      mergedSeg.prevDownloadRows = [];
+      log(`分段存檔：已追加 → ${S.nativeDir}（${multi ? "各板原始＋合併檔" : "同一檔案累積"}）。`);
+    } else if (S.dirHandle) {
       for (const b of batches) {
         const rows = [...b.prev, ...b.batch];
         if (!rows.length) { D(b.dev).prevDownloadRows = []; continue; }
@@ -2593,9 +2640,26 @@ async function refreshOneLabelRow(handle, labelText, stored) {
   await w.close();
   return labelText;
 }
+async function refreshOneLabelRowNative(filename, labelText, stored) {
+  if (!filename || labelText === stored) return stored;
+  const invoke = tauriInvoke();
+  const text = await invoke("read_data_file", { filename });
+  const hasBom = text.charCodeAt(0) === 0xFEFF;
+  const body = hasBom ? text.slice(1) : text;
+  const nl = body.indexOf("\r\n");
+  if (nl < 0) return stored;
+  const firstLine = body.slice(0, nl);
+  const rest = body.slice(nl + 2);
+  const newBody = firstLine.startsWith("Time(s),")
+    ? labelText + "\r\n" + body
+    : labelText + "\r\n" + rest;
+  await invoke("write_data_file", { filename, text: "\uFEFF" + newBody });
+  return labelText;
+}
 async function refreshSegLabelRow() {
   const all = allDevicesForExport();
-  if (!all.some((d) => D(d).segFileHandle) && !S.mergedSegFileHandle) return;
+  if (!all.some((d) => D(d).segFileHandle || D(d).segNativeName)
+      && !S.mergedSegFileHandle && !S.mergedSegNativeName) return;
   if (S.segBusy) {
     for (const d of all) D(d).segLabelDirty = true;
     return;
@@ -2604,15 +2668,20 @@ async function refreshSegLabelRow() {
   try {
     for (const dev of all) {
       const st = D(dev);
-      if (!st.segFileHandle || !st.hasData) continue;
+      if ((!st.segFileHandle && !st.segNativeName) || !st.hasData) continue;
       const labelRow = csvLabelRow(dev);
       if (!labelRow) continue;
-      st.segLabelRow = await refreshOneLabelRow(st.segFileHandle, labelRow.join(","), st.segLabelRow);
+      st.segLabelRow = st.segNativeName
+        ? await refreshOneLabelRowNative(st.segNativeName, labelRow.join(","), st.segLabelRow)
+        : await refreshOneLabelRow(st.segFileHandle, labelRow.join(","), st.segLabelRow);
       st.segLabelDirty = false;
     }
-    if (S.mergedSegFileHandle && mergedSeg.deviceCount() > 1) {
-      S.mergedSegLabelRow = await refreshOneLabelRow(
-        S.mergedSegFileHandle, mergedSeg.labelRow().join(","), S.mergedSegLabelRow);
+    if (mergedSeg.deviceCount() > 1 && (S.mergedSegFileHandle || S.mergedSegNativeName)) {
+      S.mergedSegLabelRow = S.mergedSegNativeName
+        ? await refreshOneLabelRowNative(
+            S.mergedSegNativeName, mergedSeg.labelRow().join(","), S.mergedSegLabelRow)
+        : await refreshOneLabelRow(
+            S.mergedSegFileHandle, mergedSeg.labelRow().join(","), S.mergedSegLabelRow);
     }
   } catch (e) {
     log(`分段檔標籤列更新失敗：${e.message}`);
@@ -2766,7 +2835,19 @@ async function saveRecordedRows() {
     for (const f of files) await writeTextToDir(dir, f.name, f.bytes || f.text);
     log(`記錄停止，已寫入 ${dir.name}：${files.map((f) => f.name).join("、")}（共 ${n} 筆）。`);
   };
-  if ("showDirectoryPicker" in window) {
+  await refreshNativeDir();
+  if (S.nativeDir) {
+    try {
+      const invoke = tauriInvoke();
+      for (const f of files) {
+        if (f.bytes) await invoke("write_data_bytes", { filename: f.name, bytes: Array.from(f.bytes) });
+        else await invoke("write_data_file", { filename: f.name, text: f.text });
+      }
+      log(`記錄停止，已寫入 ${S.nativeDir}：${files.map((f) => f.name).join("、")}（共 ${n} 筆）。`);
+      saved = true;
+    } catch (e) { log(`寫入儲存資料夾失敗：${e.message || e}，改請選擇資料夾。`); }
+  }
+  if (!saved && "showDirectoryPicker" in window) {
     try {
       if (S.dirHandle) { await tryDir(S.dirHandle); saved = true; }
     } catch (e) { log(`寫入已選資料夾失敗：${e.message}，改請選擇資料夾。`); }
@@ -3145,7 +3226,29 @@ function bindEvents() {
     }
   }, 5000);
 
+  refreshNativeDir();
   $("btnPickDir").onclick = async () => {
+    const invoke = tauriInvoke();
+    if (invoke && window.__TAURI__.dialog) {
+      try {
+        const dir = await window.__TAURI__.dialog.open({ directory: true });
+        if (!dir) return;
+        const st = await invoke("get_settings");
+        st.data_folder = dir;
+        await invoke("save_settings", { settings: st });
+        S.nativeDir = dir;
+        for (const d of allDevicesForExport()) {
+          D(d).segFileHandle = null; D(d).segNativeName = null; D(d).segLabelRow = null;
+        }
+        S.mergedSegFileHandle = null; S.mergedSegNativeName = null;
+        S.mergedSegLabelRow = null; S.segBaseStamp = null;
+        $("dirName").textContent = dir;
+        log(`儲存資料夾：${dir}（自動分段存檔與開啟儲存資料夾共用）。`);
+      } catch (e) {
+        log(`選擇資料夾失敗：${e.message || e}`);
+      }
+      return;
+    }
     if (!("showDirectoryPicker" in window)) {
       log("此瀏覽器不支援選擇資料夾，分段將以自動下載方式保存。");
       return;
@@ -3160,7 +3263,7 @@ function bindEvents() {
       if (e.name !== "AbortError") log(`選擇資料夾失敗：${e.message}`);
     }
   };
-  if (!("showDirectoryPicker" in window)) {
+  if (!("showDirectoryPicker" in window) && !tauriInvoke()) {
     $("btnPickDir").disabled = true;
   }
 
