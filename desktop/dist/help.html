@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-TW"><head><meta charset="utf-8"><title>SOP 教學影片</title>
+<style>
+html,body{margin:0;height:100%;background:#0b1220}
+body{display:flex;align-items:center;justify-content:center}
+video{width:100%;height:100%;object-fit:contain;background:#000}
+</style></head><body>
+<video id="sop" src="sop.mp4" controls preload="metadata" playsinline></video>
+<script>
+const v = document.getElementById("sop");
+window.__sopPlay = () => { v.currentTime = 0; v.play().catch(() => {}); };
+window.__sopPause = () => { v.pause(); };
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") window.__sopPlay();
+  else window.__sopPause();
+});
+if (document.visibilityState === "visible") window.__sopPlay();
+</script></body></html>

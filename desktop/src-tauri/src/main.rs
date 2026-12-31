@@ -262,6 +262,12 @@ fn main() {
             }
             "menu-settings" => show_window(app, "settings"),
             "menu-about" => show_window(app, "about"),
+            "menu-help" => {
+                show_window(app, "help");
+                if let Some(w) = app.get_webview_window("help") {
+                    let _ = w.eval("window.__sopPlay && window.__sopPlay()");
+                }
+            }
             "menu-quit" => app.exit(0),
             _ => {}
         })
@@ -283,6 +289,12 @@ fn main() {
                 .title("關於 OMX")
                 .inner_size(400.0, 560.0)
                 .resizable(false)
+                .visible(false)
+                .build()?;
+            WebviewWindowBuilder::new(app, "help", WebviewUrl::App("help.html".into()))
+                .title("SOP 教學影片")
+                .inner_size(1100.0, 620.0)
+                .min_inner_size(640.0, 400.0)
                 .visible(false)
                 .build()?;
 
@@ -325,7 +337,7 @@ fn main() {
                 ],
             )?;
 
-            // Native menu bar: 檔案 / 檢視 / 設定
+            // Native menu bar: 檔案 / 檢視 / 設定 / 幫助
             let file_menu = Submenu::with_items(
                 app,
                 "檔案",
@@ -365,7 +377,13 @@ fn main() {
                     &MenuItem::with_id(app, "menu-about", "關於 OMX", true, None::<&str>)?,
                 ],
             )?;
-            let menu_bar = Menu::with_items(app, &[&file_menu, &view_menu, &settings_menu])?;
+            let help_menu = Submenu::with_items(
+                app,
+                "幫助",
+                true,
+                &[&MenuItem::with_id(app, "menu-help", "SOP 教學影片", true, None::<&str>)?],
+            )?;
+            let menu_bar = Menu::with_items(app, &[&file_menu, &view_menu, &settings_menu, &help_menu])?;
             app.set_menu(menu_bar)?;
 
             let _tray = TrayIconBuilder::with_id("omx-tray")
@@ -422,6 +440,13 @@ fn main() {
                         } else {
                             window.app_handle().exit(0);
                         }
+                    }
+                    "help" => {
+                        api.prevent_close();
+                        if let Some(w) = window.app_handle().get_webview_window("help") {
+                            let _ = w.eval("window.__sopPause && window.__sopPause()");
+                        }
+                        let _ = window.hide();
                     }
                     _ => {
                         api.prevent_close();
