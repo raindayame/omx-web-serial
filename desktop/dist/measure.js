@@ -20,11 +20,11 @@ function render(){
   $('mmProgress').textContent=state==='setup'?'量測模式':`第 ${Math.min(seg+1,recipe.concs.length)} / ${recipe.concs.length} 段`;
   $('mmBar').style.width=(recipe.concs.length?Math.min(100,(seg)/recipe.concs.length*100):0)+'%';
   const titles={setup:'設置 Recipe',background:'設置背景值',wait_gas:`${recipe.gas} ${concLabel(recipe.gas,conc)}`,wait_purge:'開槍體',done:'完成'};
-  const mains={setup:'開始量測',background:'下一步',wait_gas:'開槍體（提前）',wait_purge:next!==undefined?'下一濃度（提前）':'完成（提前）',done:'結束紀錄'};
+  const mains={setup:'開始量測',background:'下一步',wait_gas:'開槍體',wait_purge:next!==undefined?'下一濃度':'完成',done:'結束紀錄'};
   $('mmTitle').textContent=titles[state];
   $('mmMain').textContent=mains[state];
   const nextStage={background:`下一階段：${recipe.gas} ${concLabel(recipe.gas,conc)}`,wait_gas:'下一階段：開槍體',
-    wait_purge:next!==undefined?`下一階段：設置背景值（${concLabel(recipe.gas,next)}）`:'下一階段：完成'};
+    wait_purge:next!==undefined?'下一階段：設置背景值':'下一階段：完成'};
   $('mmNext').textContent=nextStage[state]||'';
   $('mmSetup').style.display=state==='setup'?'block':'none';
   $('mmCount').textContent=state==='setup'||state==='done'?'--:--':fmt(remain);

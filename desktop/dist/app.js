@@ -370,7 +370,7 @@ function renderTabs() {
       `<span class="device-name"></span><span class="device-meta">${chN}ch</span>` +
       (dev.rairStale ? `<span class="device-rair">Rair!</span>` : "");
     btn.querySelector(".device-name").textContent = displayName(dev);
-    btn.title = `${displayName(dev)}${dev.comName && displayName(dev) !== dev.comName ? ` (${dev.comName})` : ""} · ${st.connected ? "已連線" : (st.reconnecting || dev.connecting ? "重連中…" : "未連線")}（右鍵：連線設定）`;
+    btn.title = `${displayName(dev)}${dev.comName && displayName(dev) !== dev.comName ? ` (${dev.comName})` : ""} · ${st.connected ? "已連線" : (st.reconnecting || dev.connecting ? "重連中…" : "未連線")}`;
     btn.onclick = () => switchDevice(dev);
     btn.ondblclick = (e) => { e.preventDefault(); renameDevice(dev); };
     btn.oncontextmenu = (e) => { e.preventDefault(); showDeviceMenu(dev, e.clientX, e.clientY); };
@@ -459,7 +459,7 @@ function showDeviceMenu(dev, x, y) {
       baudBtns.push([b, item(`${$("baudSel").value === b ? "✓ " : "　"}${b}`, () => {
         $("baudSel").value = b; saveSettings();
         for (const [v, btn] of baudBtns) btn.textContent = `${v === b ? "✓ " : "　"}${v}`;
-        log(`鮑率設為 ${b}（下次連接生效）。`);
+        log(`鮑率設為 ${b}。`);
       }, true)]);
     }
   }
@@ -624,7 +624,7 @@ async function removeDevice(dev) {
   }
   saveDevicesConfig();
   renderTabs();
-  log(`${displayName(dev)} 已移除（編號不重用）。`);
+  log(`${displayName(dev)} 已移除。`);
 }
 /* ---- 桌面版 COM 號對照（Tauri 原生列舉 × Web Serial VID/PID） ----
  * 傳輸維持 Web Serial；原生端只列舉埠名＋VID/PID（list_serial_ports）。
@@ -653,7 +653,7 @@ async function refreshComNameInner(dev) {
     if (dev.comName !== r.name) {
       dev.comName = r.name;
       logDev(dev, `COM 對照：${r.name}` + (r.ambiguous
-        ? "（同 VID/PID 多板，依列舉順序對照；如與實際不符，雙擊分頁可改名）" : ""));
+        ? "（同 VID/PID 多板，雙擊分頁可改名）" : ""));
     }
   } else if (dev.comName &&
       !(Array.isArray(enumerated) && enumerated.some((p) => p && p.name === dev.comName))) {
@@ -688,7 +688,7 @@ async function addDeviceFlow() {
       claimedPorts.delete(port); portClaimed = false;
       try { await port.close(); } catch {}
       dev.connecting = false; renderTabs();
-      log("新增裝置已取消（分頁已移除）。");
+      log("新增裝置已取消。");
       return;
     }
     /* provisional id 可能在 await 期間被 addSimDevice／移除後新建板
@@ -850,10 +850,10 @@ function setRairAll() {
     if (st.connected && st.hasData && st.timeBuf.length) {
       withDevice(dev, () => setRairLoaded());
       dev.rairStale = false;
-      logDev(dev, "Rair 已自動設置（背景結束）。");
+      logDev(dev, "Rair 已自動設置。");
     } else {
       dev.rairStale = true;
-      logDev(dev, "未連線或尚無資料，跳過 Rair 自動設置（分頁標 Rair!）。");
+      logDev(dev, "未連線或尚無資料，跳過 Rair 自動設置。");
     }
   }
   renderTabs();
@@ -1053,7 +1053,7 @@ async function esp32Setup(dev, port, baudRate) {
     st2.keepReading = true;
     markGap(dev, true); // 第一筆資料到達前合併檔留空
     updateConnUI(); renderTabs();
-    logDev(dev, `已連接 COM（${baudRate} baud），等待硬體資料以進行通道自適應偵測…`);
+    logDev(dev, `已連接 COM ${baudRate} baud，等待硬體資料…`);
     // M4：無資料看門狗——10 秒內沒收到有效資料行就提示檢查鮑率／COM 埠／供電，不自動斷線
     clearNoDataTimer(dev);
     st2.noDataTimer = setTimeout(() => {
@@ -1152,7 +1152,7 @@ async function failReconnectVerify(dev) {
   if (!st.awaitingReconnectVerify) return;
   st.awaitingReconnectVerify = false;
   st.reconnectVerifyTimer = null;
-  logDev(dev, "自動重連：該 COM 埠未回傳 ESP32 資料（可能不是 ESP32），關閉並換下一個埠重試…");
+  logDev(dev, "自動重連：該 COM 埠未回傳 ESP32 資料，換下一個埠重試…");
   st.readGen++; // 作廢驗證中的 readLoop
   st.keepReading = false;
   try { if (st.reader) await st.reader.cancel(); } catch {}
@@ -1246,7 +1246,7 @@ async function handleUnexpectedDisconnect(dev) {
   releaseWakeLock(); // 還有其他板連著時 releaseWakeLock 會保留
   updateConnUI(); renderTabs();
   if (dev === activeDevice) markChannelGridDisconnected();
-  logDev(dev, "連線異常，自動重連中（每 3 秒重試；按「斷開並換裝置」可停止）…");
+  logDev(dev, "連線異常，自動重連中…");
   tryAutoReconnect(dev);
 }
 
@@ -1957,7 +1957,7 @@ function handleLine(line, atMs) {
       S.accum[ch] = []; S.dataBuf[ch] = []; S.sensBuf[ch] = []; S.sensBufInv[ch] = []; S.seq[ch] = 0;
       mainChart.setSeries(ch, channelColorOf(ch));
     }
-    logDev(dev, `自動偵測完成：${S.channels.length} 通道（${S.channels.join(",")}）。`);
+    logDev(dev, `自動偵測完成：${S.channels.length} 通道 ${S.channels.join(",")}`);
     mainChart.resetVisible(); // 操作的是本板 swap in 的圖表狀態
     if (loadedDevice === activeDevice) { renderChannelGrid(); refreshAutoCalChannels(); }
     renderTabs();
@@ -2003,7 +2003,7 @@ function recordSample(recordSec) {
   const avgH = S.humdAcc.length ? S.humdAcc.reduce((x, y) => x + y, 0) / S.humdAcc.length : 0;
   S.tempAcc = []; S.humdAcc = [];
 
-  if (!S.hasR0) { S.r0 = { ...avg }; S.hasR0 = true; logDev(loadedDevice, "R0 已自動擷取（首筆平均值）。"); }
+  if (!S.hasR0) { S.r0 = { ...avg }; S.hasR0 = true; logDev(loadedDevice, "R0 已自動擷取。"); }
 
   pushBuf(S.timeBuf, recordSec);
   pushBuf(S.tempBuf, avgT); pushBuf(S.humdBuf, avgH);
@@ -2062,7 +2062,7 @@ function captureR0FromHistory() {
   if (!n) { log("自動擷取 R0：計時開始前 5 秒無有效讀值，保留既有 R0。"); return; }
   S.hasR0 = true;
   // 圖與 CSV 一致：既有點維持舊基準、不重算，之後的新資料才用新 R0
-  logDev(loadedDevice, `R0 已自動擷取（計時開始前 5 秒即時值，${n} 通道）。`);
+  logDev(loadedDevice, `R0 已自動擷取，${n} 通道。`);
 }
 
 // 依目前模式與靈敏度比值（R/R0 或 R0/R）重建主圖序列
@@ -2554,7 +2554,7 @@ async function flushSegment() {
         if (created) S.mergedSegLabelRow = labelRow.join(",");
       }
       mergedSeg.prevDownloadRows = [];
-      log(`分段存檔：已追加 → ${S.nativeDir}（${multi ? "各板原始＋合併檔" : "同一檔案累積"}）。`);
+      log(`分段存檔：已追加 → ${S.nativeDir}`);
     } else if (S.dirHandle) {
       for (const b of batches) {
         const rows = [...b.prev, ...b.batch];
@@ -2581,7 +2581,7 @@ async function flushSegment() {
         if (created) S.mergedSegLabelRow = labelRow.join(",");
       }
       mergedSeg.prevDownloadRows = [];
-      log(`分段存檔：已追加 → 所選資料夾（${multi ? "各板原始＋合併檔" : "同一檔案累積"}）。`);
+      log(`分段存檔：已追加 → 所選資料夾`);
     } else {
       if (!S.downloadWarned) {
         S.downloadWarned = true;
@@ -2833,7 +2833,7 @@ async function saveRecordedRows() {
   let saved = false, cancelled = false;
   const tryDir = async (dir) => {
     for (const f of files) await writeTextToDir(dir, f.name, f.bytes || f.text);
-    log(`記錄停止，已寫入 ${dir.name}：${files.map((f) => f.name).join("、")}（共 ${n} 筆）。`);
+    log(`記錄停止，已寫入 ${dir.name}：${files.map((f) => f.name).join("、")}，共 ${n} 筆。`);
   };
   await refreshNativeDir();
   if (S.nativeDir) {
@@ -2843,7 +2843,7 @@ async function saveRecordedRows() {
         if (f.bytes) await invoke("write_data_bytes", { filename: f.name, bytes: Array.from(f.bytes) });
         else await invoke("write_data_file", { filename: f.name, text: f.text });
       }
-      log(`記錄停止，已寫入 ${S.nativeDir}：${files.map((f) => f.name).join("、")}（共 ${n} 筆）。`);
+      log(`記錄停止，已寫入 ${S.nativeDir}：${files.map((f) => f.name).join("、")}，共 ${n} 筆。`);
       saved = true;
     } catch (e) { log(`寫入儲存資料夾失敗：${e.message || e}，改請選擇資料夾。`); }
   }
@@ -2863,7 +2863,7 @@ async function saveRecordedRows() {
   }
   if (!saved && !cancelled) {
     for (const f of files) { if (f.bytes) downloadBytes(f.name, f.bytes); else downloadText(f.name, f.text); }
-    log(`記錄停止，已下載 ${files.length} 個檔案（共 ${n} 筆）。`);
+    log(`記錄停止，已下載 ${files.length} 個檔案，共 ${n} 筆。`);
     saved = true;
   }
   return saved;
@@ -3028,7 +3028,7 @@ async function autoCalibrate() {
     logDev(dev, `自動校正開始：通道 ${ch}（${adcGroupChannels(group)}，ADC${group + 1}）目標 ${target} kΩ，現值 ADC${group + 1}=${fmtAdc(origV)} V；請確認該通道已接上標準電阻。`);
     let measured = await readChannelMedian(ch, dev);
     origErr = noteBest(origV, orig, measured);
-    logDev(dev, `自動校正：通道 ${ch} 目前讀值 ${fmtR(measured)} kΩ（目標 ${target} kΩ，容許 ±1%）`);
+    logDev(dev, `自動校正：通道 ${ch} 目前讀值 ${fmtR(measured)} kΩ，目標 ${target} kΩ`);
     // 試探一步，量出方向與斜率
     if (origV >= 6) throw new Error("參考電壓已在 6 V 上限，無法再向上試探");
     let sent = [...orig];
@@ -3072,16 +3072,16 @@ async function autoCalibrate() {
     if (bestErr <= tol) {
       if (!D(dev).calDone.includes(group)) D(dev).calDone.push(group);
       updateCalIndicators(); updateWorkflowUI();
-      if (dev === activeDevice) $("autoCalState").textContent = `已校正：ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
-      logDev(dev, `自動校正完成：通道 ${ch} ${fmtR(bestMeasured)} kΩ，ADC${group + 1} 由 ${fmtAdc(origV)} V 改為 ${fmtAdc(bestV)} V（y${bestVs.slice(0, 4).map(fmtAdc).join(" ")} / x${bestVs.slice(4, 8).map(fmtAdc).join(" ")}）。`);
+      if (dev === activeDevice) $("autoCalState").textContent = `已校正：ADC${group + 1} ${fmtAdc(origV)}→${fmtAdc(bestV)} V，${fmtR(bestMeasured)} kΩ`;
+      logDev(dev, `自動校正完成：通道 ${ch} ${fmtR(bestMeasured)} kΩ，ADC${group + 1} 由 ${fmtAdc(origV)} V 改為 ${fmtAdc(bestV)} V。`);
     } else if (bestV !== origV) {
-      if (dev === activeDevice) $("autoCalState").textContent = `未達 ±1%，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
-      logDev(dev, `自動校正未達 ±1%（最佳 ${fmtR(bestMeasured)} kΩ），已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
+      if (dev === activeDevice) $("autoCalState").textContent = `未達 ±1%，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V，${fmtR(bestMeasured)} kΩ`;
+      logDev(dev, `自動校正未達 ±1%，最佳 ${fmtR(bestMeasured)} kΩ，已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
     } else {
       try { await sendAdcValues(orig, dev); } catch { /* 還原失敗也如實記錄 */ }
       D(dev).adc = orig; saveDevicesConfig();
       if (dev === activeDevice) $("autoCalState").textContent = "失敗，已還原原值";
-      logDev(dev, `自動校正失敗：10 次調整後仍未進入 ±1%（目前 ${fmtR(curMeasured)} kΩ）；已還原 ADC${group + 1}=${fmtAdc(origV)} V。`);
+      logDev(dev, `自動校正失敗：10 次調整後仍未進入 ±1%，目前 ${fmtR(curMeasured)} kΩ；已還原 ADC${group + 1}=${fmtAdc(origV)} V。`);
     }
   } catch (e) {
     // 失敗時留最佳值（若有進步），否則還原原值
@@ -3090,7 +3090,7 @@ async function autoCalibrate() {
     try { await sendAdcValues(restoreVs, dev); } catch { /* 還原失敗也如實記錄 */ }
     D(dev).adc = restoreVs; saveDevicesConfig();
     if (keepBest) {
-      if (dev === activeDevice) $("autoCalState").textContent = `未達目標，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V（${fmtR(bestMeasured)} kΩ）`;
+      if (dev === activeDevice) $("autoCalState").textContent = `未達目標，已保留最佳值：ADC${group + 1} ${fmtAdc(bestV)} V，${fmtR(bestMeasured)} kΩ`;
       logDev(dev, `自動校正失敗：${e.message}；已保留最佳值 ADC${group + 1}=${fmtAdc(bestV)} V。`);
     } else {
       if (dev === activeDevice) $("autoCalState").textContent = "失敗，已還原原值";
@@ -3243,7 +3243,7 @@ function bindEvents() {
         S.mergedSegFileHandle = null; S.mergedSegNativeName = null;
         S.mergedSegLabelRow = null; S.segBaseStamp = null;
         $("dirName").textContent = dir;
-        log(`儲存資料夾：${dir}（自動分段存檔與開啟儲存資料夾共用）。`);
+        log(`儲存資料夾：${dir}`);
       } catch (e) {
         log(`選擇資料夾失敗：${e.message || e}`);
       }
@@ -3258,7 +3258,7 @@ function bindEvents() {
       for (const d of allDevicesForExport()) { D(d).segFileHandle = null; D(d).segLabelRow = null; }
       S.mergedSegFileHandle = null; S.mergedSegLabelRow = null; S.segBaseStamp = null;
       $("dirName").textContent = S.dirHandle.name;
-      log(`儲存資料夾：${S.dirHandle.name}（此分頁開啟期間有效）。`);
+      log(`儲存資料夾：${S.dirHandle.name}`);
     } catch (e) {
       if (e.name !== "AbortError") log(`選擇資料夾失敗：${e.message}`);
     }
@@ -3322,7 +3322,7 @@ function bindEvents() {
     if (!setRairLoaded()) { log("尚無資料，無法設置 Rair。"); return; }
     activeDevice.rairStale = false;
     renderTabs();
-    logDev(activeDevice, "設置 Rair 成功（以目前最新值為基準）。");
+    logDev(activeDevice, "設置 Rair 成功。");
   };
 
   $("btnRecToggle").onclick = async () => {
@@ -3343,7 +3343,7 @@ function bindEvents() {
     }
     startMergedRec();
     updateRecUI();
-    log(devices.length > 1 ? "開始手動記錄（全部板同步，存檔輸出各板電阻＋合併 CSV＋Response xlsx）。" : "開始手動記錄。");
+    log(devices.length > 1 ? "開始手動記錄。" : "開始手動記錄。");
   };
 
   window.__omxMeasure = {
@@ -3637,7 +3637,7 @@ function applyTheme(mode) {
   document.documentElement.dataset.themeMode = mode;
   S.theme = mode;
   const btn = $("btnTheme");
-  if (btn) btn.title = `${THEME_LABELS[mode]}（點按切換）`;
+  if (btn) btn.title = `${THEME_LABELS[mode]}`;
   if (typeof mainChart !== "undefined" && mainChart) mainChart.redraw();
   const c = store.load(); c.theme = mode; store.save(c);
 }
@@ -3665,9 +3665,9 @@ applyLegendMode();
 syncDeviceUI();
 drawTimer();
 if (!("serial" in navigator)) {
-  log("提醒：此瀏覽器不支援 Web Serial API，請使用 Chrome / Edge 開啟本頁。");
+  log("此瀏覽器不支援 Web Serial API。");
 } else {
   const instName = S.instrument === "keithley" ? "Keithley 2400"
     : S.instrument === "agilent" ? "Agilent 34401A" : "ESP32";
-  log(`就緒。目前儀器為 ${instName}，按分頁列「＋」新增裝置，或在分頁上按右鍵連接。`);
+  log(`就緒。`);
 }
